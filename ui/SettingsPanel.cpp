@@ -1,9 +1,5 @@
 // AutoReflex - SettingsPanel.cpp
 // Settings panel with tabs: Rules, Settings.
-//
-// Text inputs bind directly to std::string via ImGuiInputTextFlags_CallbackResize
-// so we don't pay for a large stack copy + std::string assign on every frame
-// the editor is open.
 
 #include "SettingsPanel.h"
 #include "../AutoReflex.h"
@@ -11,74 +7,14 @@
 #include "../storage/RuleStore.h"
 #include "KeyBindings.h"
 
-#include <imgui.h>
+#include "plugin_sdk/PluginUi.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace AutoReflex {
 namespace UI {
-
-namespace {
-
-struct InputTextCallback_UserData
-{
-    std::string*            Str = nullptr;
-    ImGuiInputTextCallback  ChainCallback = nullptr;
-    void*                   ChainCallbackUserData = nullptr;
-};
-
-static int InputTextCallback(ImGuiInputTextCallbackData* data)
-{
-    auto* user_data = static_cast<InputTextCallback_UserData*>(data->UserData);
-    if (!user_data || !user_data->Str) return 0;
-
-    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
-        std::string* str = user_data->Str;
-        str->resize(static_cast<size_t>(data->BufTextLen));
-        data->Buf = const_cast<char*>(str->c_str());
-        return 0;
-    }
-
-    if (user_data->ChainCallback) {
-        data->UserData = user_data->ChainCallbackUserData;
-        return user_data->ChainCallback(data);
-    }
-    return 0;
-}
-
-// Minimal std::string adapter (same mechanism as ImGui's misc/cpp/imgui_stdlib,
-// but kept local so our vendored imgui/ folder matches upstream ExamplePlugin).
-static bool InputString(const char* label, std::string& str, ImGuiInputTextFlags flags = 0,
-                        ImGuiInputTextCallback callback = nullptr, void* user_data = nullptr)
-{
-    IM_ASSERT((flags & ImGuiInputTextFlags_CallbackResize) == 0);
-    flags |= ImGuiInputTextFlags_CallbackResize;
-
-    InputTextCallback_UserData cb_user_data;
-    cb_user_data.Str = &str;
-    cb_user_data.ChainCallback = callback;
-    cb_user_data.ChainCallbackUserData = user_data;
-
-    return ImGui::InputText(label, const_cast<char*>(str.c_str()), str.capacity() + 1, flags, InputTextCallback, &cb_user_data);
-}
-
-static bool InputStringMultiline(const char* label, std::string& str, const ImVec2& size,
-                                 ImGuiInputTextFlags flags = 0,
-                                 ImGuiInputTextCallback callback = nullptr, void* user_data = nullptr)
-{
-    IM_ASSERT((flags & ImGuiInputTextFlags_CallbackResize) == 0);
-    flags |= ImGuiInputTextFlags_CallbackResize;
-
-    InputTextCallback_UserData cb_user_data;
-    cb_user_data.Str = &str;
-    cb_user_data.ChainCallback = callback;
-    cb_user_data.ChainCallbackUserData = user_data;
-
-    return ImGui::InputTextMultiline(label, const_cast<char*>(str.c_str()), str.capacity() + 1, size, flags, InputTextCallback, &cb_user_data);
-}
-
-} // namespace
 
 Rules::Rule SettingsPanel::CreateNewRule(const std::string& name) {
     Rules::Rule rule;
@@ -127,7 +63,7 @@ void SettingsPanel::DrawGeneralTab(AutoReflexPlugin* plugin) {
     ImGui::Checkbox("Show execution gate (dev)", &plugin->m_ShowGateReason);
     if (plugin->m_ShowGateReason) {
         ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "Gate: %s",
-            plugin->GetLastExecutionGateReason().c_str());
+            plugin->GetLastExecutionGateReason());
     }
 
     ImGui::Spacing();
@@ -187,8 +123,9 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
         ImGui::SameLine();
 
         const float keyComboWidth = 92.0f;
-        const float keyComboX = ImGui::GetWindowContentRegionMax().x - keyComboWidth;
-        const float nameWidth = std::max(80.0f, keyComboX - ImGui::GetCursorPosX() - 6.0f);
+        const float keyComboOffset = ImGui::GetContentRegionAvail().x - keyComboWidth;
+        const float keyComboX = ImGui::GetCursorPosX() + keyComboOffset;
+        const float nameWidth = std::max(80.0f, keyComboOffset - 6.0f);
 
         ImGui::SetNextItemWidth(nameWidth);
         std::string displayName = rule.Name;
@@ -264,7 +201,7 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
         ImGui::TextUnformatted("Name");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1.0f);
-        InputString("##selectedRuleName", s_NameDraft);
+        PluginUi::InputString("##selectedRuleName", nullptr, s_NameDraft);
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             auto trimAscii = [](std::string s) {
                 size_t a = 0;
@@ -376,7 +313,7 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
 
         ImGui::PushStyleColor(ImGuiCol_Text, textColor);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 4.0f));
-        InputStringMultiline("##CompileOutput", compileText, editSize, ImGuiInputTextFlags_ReadOnly);
+        PluginUi::InputStringMultiline("##CompileOutput", compileText, editSize, ImGuiInputTextFlags_ReadOnly);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
 
@@ -492,8 +429,6 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
     auto& rule = rules[plugin->m_SelectedRuleIndex];
     ImGui::PushID(plugin->m_SelectedRuleIndex);
 
-    // Script editor — InputTextMultiline binds to rule.ScriptBody directly via
-    // ImGui's std::string adapter. No 16 KB stack copy on every frame.
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Script:");
     ImGui::SameLine();
@@ -513,7 +448,7 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
     editorSize.y -= 8.0f;
     if (editorSize.y < 80.0f) editorSize.y = 80.0f;
     ImGui::BeginChild("ScriptEditor", editorSize, true);
-    InputStringMultiline("##script", rule.ScriptBody, ImVec2(-1, -1));
+    PluginUi::InputStringMultiline("##script", rule.ScriptBody, ImVec2(-1, -1));
     ImGui::EndChild();
 
     ImGui::PopID();

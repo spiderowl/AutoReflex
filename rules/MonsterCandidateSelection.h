@@ -2,14 +2,14 @@
 
 #pragma once
 
-#include "../sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
 #include <cstddef>
 #include <vector>
 
 namespace AutoReflex::Rules {
 
-bool BuildClosestMonsterCandidateListsForSnapshot(
+void BuildClosestMonsterCandidateListsForSnapshot(
     const PluginSDK::Snapshot& gameSnapshot,
     std::size_t maximumCandidateCount,
     bool buildHostileCandidates,

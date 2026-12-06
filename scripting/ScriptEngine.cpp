@@ -8,7 +8,7 @@
 
 #include "exprtk.hpp"
 
-#include <imgui.h>
+#include <imgui/imgui.h>
 
 #include <cmath>
 #include <string>
@@ -21,7 +21,6 @@ using parser_t       = exprtk::parser<double>;
 CompiledExpression::CompiledExpression()
     : expression_(std::make_unique<expression_t>())
     , symbolTable_(std::make_unique<symbol_table_t>())
-    , parser_(std::make_unique<parser_t>())
 {
     symbolTable_->add_variable("e_Id",            e_Id);
     symbolTable_->add_variable("e_IsValid",       e_IsValid);
@@ -90,10 +89,6 @@ void LowerAsciiInPlace(std::string& s) {
     for (char& c : s) c = AsciiToLower(c);
 }
 
-bool Contains(const std::string& haystack, const std::string& needle) {
-    return haystack.find(needle) != std::string::npos;
-}
-
 } // anonymous namespace
 
 void ScriptEngine::SetBuffsDumpPath(const std::string& path)
@@ -145,40 +140,19 @@ bool CompiledExpression::EvaluatePlayerCondition(
     return expression_->value() != 0.0;
 }
 
-void CompiledExpression::ComputeNeedsFlags()
-{
-    needsCursorPx_   = compiledString_.find("e_CursorDistPx")  != std::string::npos;
-    needsCursorSq_   = compiledString_.find("e_CursorDistSq")  != std::string::npos;
-    needsBuffs_      = (compiledString_.find("hasBuffIdx(")          != std::string::npos)
-                    || (compiledString_.find("hasBuffValueIdx(")     != std::string::npos)
-                    || (compiledString_.find("hasBuffIdxGate(")      != std::string::npos)
-                    || (compiledString_.find("hasBuffValueIdxGate(") != std::string::npos);
-    needsPath_       = compiledString_.find("pathContainsIdx(") != std::string::npos;
-    needsCursorForBuffGate_ = (compiledString_.find("hasBuffIdxGate(") != std::string::npos)
-                           || (compiledString_.find("hasBuffValueIdxGate(") != std::string::npos);
-}
-
 bool CompiledExpression::CompileExpressionString(
     const std::string& rawExpressionString,
     std::string& outErrorMessage)
 {
-    exprString_ = rawExpressionString;
-    compiledString_.clear();
+    std::string translated;
     buffNeedles_.clear();
     pathNeedles_.clear();
-    pathNeedlesLower_.clear();
-
     if (!AutoReflex::Scripting::Internal::PreprocessUserExpressionStringToExprtkExpressionString(
-            exprString_, compiledString_, buffNeedles_, pathNeedles_, outErrorMessage)) {
+            rawExpressionString, translated, buffNeedles_, pathNeedles_, outErrorMessage)) {
         return false;
     }
 
-    pathNeedlesLower_.reserve(pathNeedles_.size());
-    for (const auto& n : pathNeedles_) {
-        std::string lower = n;
-        LowerAsciiInPlace(lower);
-        pathNeedlesLower_.push_back(std::move(lower));
-    }
+    for (auto& needle : pathNeedles_) LowerAsciiInPlace(needle);
 
     symbolTable_->add_function("hasBuffIdx",      &HasBuffIdxThunk);
     symbolTable_->add_function("hasBuffValueIdx", &HasBuffValueIdxThunk);
@@ -186,12 +160,16 @@ bool CompiledExpression::CompileExpressionString(
     symbolTable_->add_function("hasBuffValueIdxGate", &HasBuffValueIdxGateThunk);
     symbolTable_->add_function("pathContainsIdx", &PathContainsIdxThunk);
 
-    if (!parser_->compile(compiledString_, *expression_)) {
-        outErrorMessage = "Expression compilation failed. Translated: " + compiledString_;
+    parser_t parser;
+    if (!parser.compile(translated, *expression_)) {
+        outErrorMessage = "Expression compilation failed. Translated: " + translated;
         return false;
     }
 
-    ComputeNeedsFlags();
+    needsCursorPx_ = translated.find("e_CursorDistPx") != std::string::npos;
+    needsCursor_ = needsCursorPx_ || translated.find("e_CursorDistSq") != std::string::npos
+        || translated.find("hasBuffIdxGate(") != std::string::npos
+        || translated.find("hasBuffValueIdxGate(") != std::string::npos;
     outErrorMessage.clear();
     return true;
 }
@@ -225,20 +203,17 @@ bool CompiledExpression::EvaluateExpressionAgainstEntity(
     BindPlayerVitalsFromTickCache();
     buffsCacheReady_ = false;
     buffsCache_.clear();
+    buffMatches_.assign(buffNeedles_.size(), BuffMatch{});
 
     const std::vector<PluginSDK::Buff>* dbgPtr = nullptr;
     const bool dumpEnabled = AutoReflex::Scripting::Internal::GetIsBuffsDebugDumpEnabled();
 
-    if (needsBuffs_) {
-        buffResultCache_.assign(buffNeedles_.size(), -1);
-        buffValueCache_.assign(buffNeedles_.size(), static_cast<int16_t>(-32768));
-    }
-    if (needsPath_) {
+    if (!pathNeedles_.empty()) {
         pathResultCache_.assign(pathNeedles_.size(), -1);
         pathLowerReady_ = false;
     }
 
-    if (needsCursorPx_ || needsCursorSq_ || needsCursorForBuffGate_) {
+    if (needsCursor_) {
         if (AutoReflex::Core::g_ActiveEvalTickCache) {
             AutoReflex::Core::g_ActiveEvalTickCache->GetOrComputeCursorDistance(
                 pluginContext,
@@ -268,7 +243,7 @@ bool CompiledExpression::EvaluateExpressionAgainstEntity(
         e_CursorDistSq = 1.0e18;
     }
 
-    if (dumpEnabled && needsBuffs_) {
+    if (dumpEnabled && !buffNeedles_.empty()) {
         dbgPtr = GetBuffsDataCached();
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
             entity,
@@ -279,7 +254,7 @@ bool CompiledExpression::EvaluateExpressionAgainstEntity(
     const double result = expression_->value();
 
     if (dumpEnabled && result != 0.0) {
-        if (!dbgPtr && needsBuffs_) {
+        if (!dbgPtr && !buffNeedles_.empty()) {
             dbgPtr = GetBuffsDataCached();
         }
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
@@ -293,54 +268,48 @@ const std::vector<PluginSDK::Buff>* CompiledExpression::GetBuffsDataCached() con
 {
     if (!curCtx_ || !curEnt_) return nullptr;
 
+    const uintptr_t buffsAddr = curEnt_->Components.Buffs;
+    if (buffsAddr == 0) return nullptr;
+
+    if (const auto* tickCache = AutoReflex::Core::g_ActiveEvalTickCache) {
+        return tickCache->GetOrLoadBuffs(*curCtx_, buffsAddr);
+    }
+
     if (!buffsCacheReady_) {
+        buffsCache_ = curCtx_->Components.EnumerateBuffs(buffsAddr);
         buffsCacheReady_ = true;
-        buffsCache_.clear();
-
-        const uintptr_t buffsAddr =
-            AutoReflex::Scripting::Internal::ResolveBuffsComponentAddress(*curEnt_);
-        if (buffsAddr == 0) {
-            return &buffsCache_;
-        }
-
-        if (AutoReflex::Core::g_ActiveEvalTickCache) {
-            const auto* sharedBuffs =
-                AutoReflex::Core::g_ActiveEvalTickCache->GetOrLoadBuffs(*curCtx_, buffsAddr);
-            if (sharedBuffs) {
-                buffsCache_ = *sharedBuffs;
-            }
-        } else {
-            buffsCache_ = curCtx_->Components.EnumerateBuffs(buffsAddr);
-        }
     }
 
     return &buffsCache_;
 }
 
-bool CompiledExpression::HasBuffIdx(int idx) const
+CompiledExpression::BuffMatch CompiledExpression::FindBuff(int idx) const
 {
-    if (!curCtx_ || !curEnt_) return false;
-    if (idx < 0 || idx >= static_cast<int>(buffNeedles_.size())) return false;
+    if (!curCtx_ || !curEnt_ || idx < 0 || static_cast<size_t>(idx) >= buffMatches_.size()) {
+        return {};
+    }
 
-    if (idx < static_cast<int>(buffResultCache_.size()) && buffResultCache_[idx] != -1)
-        return buffResultCache_[idx] == 1;
+    auto& match = buffMatches_[idx];
+    if (match.lookedUp) return match;
 
     const auto* buffs = GetBuffsDataCached();
     if (!buffs || buffs->empty()) {
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(*curEnt_, nullptr, "ReadBuffsComponent_NoAddr");
-        if (idx < static_cast<int>(buffResultCache_.size())) buffResultCache_[idx] = 0;
-        return false;
+    } else {
+        AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(*curEnt_, buffs, "ReadBuffsComponent");
+        const auto buff = std::ranges::find(*buffs, buffNeedles_[idx], &PluginSDK::Buff::Name);
+        if (buff != buffs->end()) {
+            match.found = true;
+            match.charges = buff->Charges;
+        }
     }
-    AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
-        *curEnt_, buffs, "ReadBuffsComponent");
+    match.lookedUp = true;
+    return match;
+}
 
-    bool found = false;
-    const auto& needle = buffNeedles_[idx];
-    for (const auto& b : *buffs) {
-        if (b.Name == needle) { found = true; break; }
-    }
-    if (idx < static_cast<int>(buffResultCache_.size())) buffResultCache_[idx] = found ? 1 : 0;
-    return found;
+bool CompiledExpression::HasBuffIdx(int idx) const
+{
+    return FindBuff(idx).found;
 }
 
 bool CompiledExpression::HasBuffIdxGate(int idx, double limitSq) const
@@ -351,28 +320,7 @@ bool CompiledExpression::HasBuffIdxGate(int idx, double limitSq) const
 
 double CompiledExpression::HasBuffValueIdx(int idx) const
 {
-    if (!curCtx_ || !curEnt_) return 0.0;
-    if (idx < 0 || idx >= static_cast<int>(buffNeedles_.size())) return 0.0;
-
-    if (idx < static_cast<int>(buffValueCache_.size()) && buffValueCache_[idx] != static_cast<int16_t>(-32768))
-        return static_cast<double>(buffValueCache_[idx]);
-
-    const auto* buffs = GetBuffsDataCached();
-    if (!buffs || buffs->empty()) {
-        AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(*curEnt_, nullptr, "ReadBuffsComponent_NoAddr");
-        if (idx < static_cast<int>(buffValueCache_.size())) buffValueCache_[idx] = 0;
-        return 0.0;
-    }
-    AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
-        *curEnt_, buffs, "ReadBuffsComponent");
-
-    int16_t value = 0;
-    const auto& needle = buffNeedles_[idx];
-    for (const auto& b : *buffs) {
-        if (b.Name == needle) { value = b.Charges; break; }
-    }
-    if (idx < static_cast<int>(buffValueCache_.size())) buffValueCache_[idx] = value;
-    return static_cast<double>(value);
+    return static_cast<double>(FindBuff(idx).charges);
 }
 
 double CompiledExpression::HasBuffValueIdxGate(int idx, double limitSq) const
@@ -384,7 +332,7 @@ double CompiledExpression::HasBuffValueIdxGate(int idx, double limitSq) const
 bool CompiledExpression::PathContainsIdx(int idx) const
 {
     if (!curEnt_) return false;
-    if (idx < 0 || idx >= static_cast<int>(pathNeedlesLower_.size())) return false;
+    if (idx < 0 || idx >= static_cast<int>(pathNeedles_.size())) return false;
 
     if (idx < static_cast<int>(pathResultCache_.size()) && pathResultCache_[idx] != -1)
         return pathResultCache_[idx] == 1;
@@ -395,7 +343,7 @@ bool CompiledExpression::PathContainsIdx(int idx) const
         pathLowerReady_ = true;
     }
 
-    const bool ok = Contains(pathLowerScratch_, pathNeedlesLower_[idx]);
+    const bool ok = pathLowerScratch_.find(pathNeedles_[idx]) != std::string::npos;
     if (idx < static_cast<int>(pathResultCache_.size())) pathResultCache_[idx] = ok ? 1 : 0;
     return ok;
 }

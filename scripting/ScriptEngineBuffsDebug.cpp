@@ -65,11 +65,6 @@ bool GetIsBuffsDebugDumpEnabled()
 #endif
 }
 
-uintptr_t ResolveBuffsComponentAddress(const PluginSDK::Entity& entity)
-{
-    return entity.Components.Buffs;
-}
-
 void AppendBuffsDebugDumpLine(
     const PluginSDK::Entity& entity,
     const std::vector<PluginSDK::Buff>* buffsOrNull,

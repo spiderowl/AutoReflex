@@ -12,7 +12,7 @@
 #include <string>
 #include <memory>
 
-#include "../sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
 namespace AutoReflex { namespace Storage { class RuleStore; }}
 

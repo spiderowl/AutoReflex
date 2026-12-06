@@ -6,17 +6,13 @@
 
 
 
-#include "sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
 
-
-#include <string>
 
 #include <memory>
 
 #include <chrono>
-
-#include <filesystem>
 
 
 
@@ -74,11 +70,13 @@ public:
 
 
 
-    const std::string& GetLastExecutionGateReason() const { return m_LastExecutionGateReason; }
+    const char* GetLastExecutionGateReason() const { return m_LastExecutionGateReason; }
 
 
 
 private:
+
+    bool BindImGui() const;
 
     void LoadSettings();
 
@@ -120,7 +118,7 @@ private:
 
 
 
-    std::string m_LastExecutionGateReason = "Idle";
+    const char* m_LastExecutionGateReason = "Idle";
 
 };
 

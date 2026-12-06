@@ -1,36 +1,9 @@
-// AutoReflex - ShouldExecute
-
-// Gate check: are we in a game state where rules are allowed to fire?
-
-
-
 #pragma once
 
-
-
-#include "EvalTickCache.h"
-
-#include "../sdk/PluginSDK.h"
-
-
-
-#include <string>
-
-
+#include "plugin_sdk/PluginSDK.h"
 
 namespace AutoReflex {
 
-
-
-bool DetermineWhetherRulesShouldExecute(
-
-    const PluginSDK::Snapshot& gameSnapshot,
-
-    const Core::EvalTickCache& tickCache,
-
-    std::string& outExecutionGateReason);
-
-
+const char* GetSnapshotBlockReason(const PluginSDK::Snapshot& snapshot);
 
 } // namespace AutoReflex
-

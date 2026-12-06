@@ -1,36 +1,39 @@
 # AutoReflex Internals (Design + Intent)
 
-This document explains **how AutoReflex works internally**, and **why** the key functions exist.
-It is written for future maintenance (performance + correctness) and aims to match the current code.
+## Host integration
 
-Constraints / invariants we intentionally keep:
+`AutoReflex.vcxproj` uses `POEFixerSdkRoot` for both the SDK headers and ImGui source files in Release and Debug builds. The default is `C:\auto_help\AUTO_POE\ExamplePlugin\POEFixer`. Update the shared ExamplePlugin checkout as a unit so its SDK and ImGui versions match the host. [POEFixer ExamplePlugin revision 84ac5cc](https://github.com/POEFixer/ExamplePlugin/tree/84ac5ccfb3f9f06c259e38c684bf5d9b834e0204)
 
-- **Never modify `sdk/` or `imgui/`** in this repo (keep parity with upstream POEFixer/ExamplePlugin).
-- Hot path goals: **cheap filters first**, defer `GetSnapshot()` until needed, avoid repeated host calls across rules on the same tick.
+| Release build setting | Value |
+| --- | --- |
+| Output | x64 Unicode DLL |
+| Compiler and language | MSVC v143, C++20 |
+| C++ runtime | `/MD` (`MultiThreadedDLL`) |
+| Upstream preprocessor definitions | `PLUGIN_EXPORTS`, `NDEBUG`, `_WINDOWS`, `_USRDLL`, `_CRT_SECURE_NO_WARNINGS` |
 
----
+`POEFIXER_PLUGIN_INFO` supplies the DLL's `AutoReflex` identity, version, SDK version, and ImGui version. POEFixer reads that metadata before calling `CreatePlugin` and then attaches the host services through `PluginSDK_AttachHost`. The host can bind a different ImGui context before each callback. `DrawSettings()` uses the settings context, and `DrawUI()` uses the overlay context for cursor-relative rules. Both callbacks skip work that requires ImGui when the host has supplied no context.
 
 ## High-level pipeline
 
-AutoReflex runs as a POEFixer plugin (SDK v6). The host calls `AutoReflexPlugin::DrawUI()` every frame.
+The host calls `AutoReflexPlugin::DrawUI()` every frame while the plugin is enabled.
 
 The plugin uses a **two-stage gate** before doing any expensive work:
 
 1. **Cheap gates (no snapshot)** — every frame:
-   - `HostCompatible()` / `ctx()` valid
+   - `HostCompatible()` confirms the SDK ABI is available
    - `Game.IsAttached()`, `IsInGame()`, `IsForeground()`
-   - `AnimationLock` not active (`WaitAfterPressMs` after a keypress)
+   - `Game.IsHostAutomationActive()` pauses AutoReflex while POEFixer is driving game input
+   - `AnimationLock` has elapsed (`WaitAfterPressMs` after a keypress)
+   - The overlay ImGui context is available
 2. **Eval tick** — after cheap gates pass:
-   - `Game.GetSnapshot()` once per `DrawUI()` call (cadence follows the host's game data poll)
-   - `EvalTickCache::BeginTick()` — mouse position, player grace buff, per-tick W2S/buff caches
-   - `DetermineWhetherRulesShouldExecute(...)` — town/hideout/pause/skill tree/dead/grace
+   - `Game.GetSnapshot(EntityType::Monster)` supplies player and area state plus the monster entities used by rules
+   - `GetSnapshotBlockReason()` checks town, hideout, pause, the skill tree, and player death
+   - `EvalTickCache::BeginTick()` captures the cursor and checks the player grace buff after those gates pass
    - `RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(...)`
 
-Important behavior decisions:
-
-- **One fire per evaluation tick**: once any rule triggers, remaining rules are skipped for that tick.
-- Rule evaluation cadence is **not** throttled inside the plugin — POEFixer controls snapshot freshness via host Performance settings.
-- **Animation lock** honors `WaitAfterPressMs` after each keypress (blocks eval until elapsed).
+- At most one rule fires per evaluation tick. A rule must also satisfy its own cooldown.
+- The host controls snapshot freshness through its Performance settings.
+- After a rule fires, its `WaitAfterPressMs` sets the animation lock for all subsequent rule evaluation.
 
 ---
 
@@ -54,6 +57,8 @@ Important behavior decisions:
   - `CompiledExpression`: compile + evaluate via EXPRTK
   - DSL preprocessing via `ScriptEngineDslPreprocessor`
   - uses `EvalTickCache` for cursor distance and buff reads across rules on the same tick
+- `storage/` loads and saves rules in `rules/*.json` and plugin preferences in `config/settings.json` under the plugin directory.
+- `ui/SettingsPanel.cpp` edits rules and reports compilation errors. `game/KeySender.h` sends the selected virtual key when a rule fires.
 
 ---
 
@@ -70,13 +75,12 @@ From `rules/Rule.h`:
 
 Hot-path structure:
 
-1. Scan enabled rules to decide whether to build hostile and/or friendly candidate lists.
-2. Build candidate lists (once per tick, capped at `kMaxCandidates`):
+1. Evaluate eligible rules in `Order`. Player rules can fire before any candidate selection runs.
+2. When the first eligible monster rule is reached, build the needed candidate lists once for the tick, capped at `kMaxCandidates`.
    - `EntityType::Monster`, valid, alive, awake, inner/outer zone
-   - sorted by squared grid distance to player
+   - closest subset selected by squared grid distance to the player
    - split by `Reaction` (0 hostile, 2 friendly)
-3. Evaluate rules in `Order`; for each entity in the matching list, run `CompiledExpression::Evaluate(...)`.
-4. On first fire: call `onRuleFired`, set `animationLock.Engage(rule.WaitAfterPressMs)`, stop.
+3. Monster rules test candidates in the matching list. The first firing rule calls `onRuleFired`, starts its cooldown, and engages the animation lock.
 
 Candidate vectors are `thread_local` and reused each tick to avoid allocations.
 
@@ -89,7 +93,8 @@ Rules are EXPRTK double expressions (non-zero = true).
 ### Compile stage
 
 - Preprocess DSL (`monsterCount` / `friendlyMonsterCount` chains) → pure EXPRTK
-- Intern buff/path needles; register `hasBuffIdx`, `hasBuffIdxGate`, `pathContainsIdx`, etc.
+- Intern buff and path names for the registered rule functions.
+- Keep the compiled expression and its symbols after compilation. The parser is local to the compile step.
 - Compute internal needs flags at compile time to skip unused host calls during evaluation
 
 ### Evaluate stage
@@ -121,7 +126,7 @@ Unsubscribe in `OnDisable` via stored `EventsService::Token`s.
 ## Settings / UI
 
 - `ShowGateReason` — dev toggle showing `m_LastExecutionGateReason` (persisted in `config/settings.json`)
-- Test Fire uses the **selected rule's key**, not a hardcoded Q
+- Test Fire uses the selected rule's key and defaults to Q when no key is selected. It pauses while POEFixer is driving game input.
 - Host SDK incompatibility banner when `HostCompatible()` is false
 
 ---

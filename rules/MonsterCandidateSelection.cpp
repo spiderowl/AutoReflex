@@ -9,25 +9,10 @@ namespace AutoReflex::Rules {
 
 namespace {
 
-void EnsureCandidateBuffersAreReserved(
-    std::vector<std::pair<float, const PluginSDK::Entity*>>& outHostileScoredCandidates,
-    std::vector<std::pair<float, const PluginSDK::Entity*>>& outFriendlyScoredCandidates,
-    std::vector<const PluginSDK::Entity*>& outHostileMonsterCandidates,
-    std::vector<const PluginSDK::Entity*>& outFriendlyMonsterCandidates,
-    std::size_t maximumCandidateCount)
-{
-    static thread_local bool hasReservedCandidateBuffers = false;
-    if (hasReservedCandidateBuffers) return;
-
-    outHostileScoredCandidates.reserve(512);
-    outFriendlyScoredCandidates.reserve(256);
-    outHostileMonsterCandidates.reserve(maximumCandidateCount);
-    outFriendlyMonsterCandidates.reserve(maximumCandidateCount);
-    hasReservedCandidateBuffers = true;
-}
+using ScoredCandidates = std::vector<std::pair<float, const PluginSDK::Entity*>>;
 
 void CopyUpToClosestEntitiesFromScoredList(
-    std::vector<std::pair<float, const PluginSDK::Entity*>>& scoredEntitiesByDistanceSquared,
+    ScoredCandidates& scoredEntitiesByDistanceSquared,
     std::vector<const PluginSDK::Entity*>& outCandidateEntities,
     std::size_t maximumCandidateCount)
 {
@@ -53,7 +38,7 @@ void CopyUpToClosestEntitiesFromScoredList(
 
 } // namespace
 
-bool BuildClosestMonsterCandidateListsForSnapshot(
+void BuildClosestMonsterCandidateListsForSnapshot(
     const PluginSDK::Snapshot& gameSnapshot,
     std::size_t maximumCandidateCount,
     bool buildHostileCandidates,
@@ -63,18 +48,9 @@ bool BuildClosestMonsterCandidateListsForSnapshot(
 {
     if (!buildHostileCandidates) outHostileMonsterCandidates.clear();
     if (!buildFriendlyCandidates) outFriendlyMonsterCandidates.clear();
-    if (!buildHostileCandidates && !buildFriendlyCandidates) return true;
-    static thread_local std::vector<std::pair<float, const PluginSDK::Entity*>>
-        hostileScoredCandidatesByDistanceSquared;
-    static thread_local std::vector<std::pair<float, const PluginSDK::Entity*>>
-        friendlyScoredCandidatesByDistanceSquared;
-
-    EnsureCandidateBuffersAreReserved(
-        hostileScoredCandidatesByDistanceSquared,
-        friendlyScoredCandidatesByDistanceSquared,
-        outHostileMonsterCandidates,
-        outFriendlyMonsterCandidates,
-        maximumCandidateCount);
+    if (!buildHostileCandidates && !buildFriendlyCandidates) return;
+    static thread_local ScoredCandidates hostileScoredCandidatesByDistanceSquared;
+    static thread_local ScoredCandidates friendlyScoredCandidatesByDistanceSquared;
 
     hostileScoredCandidatesByDistanceSquared.clear();
     friendlyScoredCandidatesByDistanceSquared.clear();
@@ -120,8 +96,6 @@ bool BuildClosestMonsterCandidateListsForSnapshot(
             outFriendlyMonsterCandidates,
             maximumCandidateCount);
     }
-
-    return true;
 }
 
 } // namespace AutoReflex::Rules

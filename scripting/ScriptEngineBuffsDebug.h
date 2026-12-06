@@ -2,9 +2,8 @@
 
 #pragma once
 
-#include "sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
-#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -14,9 +13,6 @@ void AppendBuffsDebugDumpLine(
     const PluginSDK::Entity& entity,
     const std::vector<PluginSDK::Buff>* buffsOrNull,
     const char* tag);
-
-uintptr_t ResolveBuffsComponentAddress(
-    const PluginSDK::Entity& entity);
 
 void SetBuffsDebugDumpFilePath(const std::string& buffsDumpFilePath);
 

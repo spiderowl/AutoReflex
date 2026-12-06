@@ -10,8 +10,16 @@
 #include "scripting/ScriptEngine.h"
 #include "ui/SettingsPanel.h"
 
-#include <imgui.h>
+#include <imgui/imgui.h>
 #include <filesystem>
+
+bool AutoReflexPlugin::BindImGui() const {
+    auto* context = static_cast<ImGuiContext*>(ctx()->ImGuiContext);
+    if (!context) return false;
+
+    ImGui::SetCurrentContext(context);
+    return true;
+}
 
 void AutoReflexPlugin::ConfigureBuffsDebugDumpPaths() {
     try {
@@ -27,8 +35,6 @@ void AutoReflexPlugin::ConfigureBuffsDebugDumpPaths() {
 }
 
 void AutoReflexPlugin::SubscribeToHostEvents() {
-    if (!ctx()) return;
-
     auto& events = const_cast<PluginSDK::EventsService&>(ctx()->Events);
 
     m_AreaChangeToken = events.OnAreaChange([this]() {
@@ -43,7 +49,6 @@ void AutoReflexPlugin::SubscribeToHostEvents() {
 }
 
 void AutoReflexPlugin::UnsubscribeFromHostEvents() {
-    if (!ctx()) return;
     auto& events = const_cast<PluginSDK::EventsService&>(ctx()->Events);
     if (m_AreaChangeToken.Valid()) events.Unsubscribe(m_AreaChangeToken);
     if (m_GameDetachedToken.Valid()) events.Unsubscribe(m_GameDetachedToken);
@@ -52,11 +57,8 @@ void AutoReflexPlugin::UnsubscribeFromHostEvents() {
 }
 
 void AutoReflexPlugin::OnEnable(bool /*isGameAttached*/) {
-    if (!HostCompatible() || !ctx()) return;
-
-    if (ctx()->ImGuiContext) {
-        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-    }
+    if (!HostCompatible()) return;
+    BindImGui();
 
     ConfigureBuffsDebugDumpPaths();
     SubscribeToHostEvents();
@@ -83,9 +85,11 @@ void AutoReflexPlugin::OnDisable() {
 }
 
 void AutoReflexPlugin::DrawSettings() {
+    if (!BindImGui()) return;
+
     AutoReflex::UI::SettingsPanel::Draw(this);
 
-    if (m_TestFireEnabled) {
+    if (m_TestFireEnabled && HostCompatible() && !ctx()->Game.IsHostAutomationActive()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - m_LastTestFire >= std::chrono::milliseconds(static_cast<uint32_t>(m_TestFireCooldownSec * 1000.0f))) {
             WORD testKey = 'Q';
@@ -103,7 +107,7 @@ void AutoReflexPlugin::DrawSettings() {
 }
 
 void AutoReflexPlugin::DrawUI() {
-    if (!HostCompatible() || !ctx()) {
+    if (!HostCompatible()) {
         m_LastExecutionGateReason = "SDK incompatible";
         return;
     }
@@ -122,21 +126,31 @@ void AutoReflexPlugin::DrawUI() {
         m_LastExecutionGateReason = "Game not foreground";
         return;
     }
+    if (hostContext.Game.IsHostAutomationActive()) {
+        m_LastExecutionGateReason = "Host automation active";
+        return;
+    }
 
     if (m_AnimationLock.IsLocked()) {
         m_LastExecutionGateReason = "Animation wait";
         return;
     }
 
-    const PluginSDK::Snapshot snapshot = hostContext.Game.GetSnapshot();
+    if (!BindImGui()) {
+        m_LastExecutionGateReason = "Overlay context unavailable";
+        return;
+    }
+
+    const PluginSDK::Snapshot snapshot = hostContext.Game.GetSnapshot(PluginSDK::EntityType::Monster);
+    if (const char* blockReason = AutoReflex::GetSnapshotBlockReason(snapshot)) {
+        m_LastExecutionGateReason = blockReason;
+        return;
+    }
 
     AutoReflex::Core::EvalTickCache tickCache;
     tickCache.BeginTick(hostContext, snapshot);
-
-    std::string executionGateReason;
-    if (!AutoReflex::DetermineWhetherRulesShouldExecute(
-            snapshot, tickCache, executionGateReason)) {
-        m_LastExecutionGateReason = std::move(executionGateReason);
+    if (tickCache.PlayerHasGracePeriod()) {
+        m_LastExecutionGateReason = "Grace period";
         return;
     }
 
@@ -181,3 +195,10 @@ extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
     delete plugin;
 }
+
+POEFIXER_PLUGIN_INFO(
+    "AutoReflex",
+    "AutoReflex",
+    "1.0.0",
+    "spiderowl",
+    "Configurable keypress rules based on player vitals, buffs, and nearby monsters.")

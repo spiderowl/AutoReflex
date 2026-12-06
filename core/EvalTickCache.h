@@ -3,10 +3,11 @@
 
 #pragma once
 
-#include "../sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
-#include <imgui.h>
+#include <imgui/imgui.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -21,21 +22,15 @@ public:
         const PluginSDK::Context& pluginContext,
         const PluginSDK::Snapshot& gameSnapshot)
     {
-        mouseReady_ = false;
-        playerBuffsReady_ = false;
-        playerBuffs_.clear();
+        playerHasGracePeriod_ = false;
         cursorByEntityId_.clear();
         buffsByComponentAddr_.clear();
 
-        const ImVec2 mouse = ImGui::GetMousePos();
-        mouseX_ = mouse.x;
-        mouseY_ = mouse.y;
-        mouseReady_ = true;
+        mouse_ = ImGui::GetMousePos();
 
-        if (gameSnapshot.Player.Components.HasBuffs()) {
-            playerBuffs_ = pluginContext.Components.EnumerateBuffs(
-                gameSnapshot.Player.Components.Buffs);
-            playerBuffsReady_ = true;
+        if (const auto* buffs = GetOrLoadBuffs(pluginContext, gameSnapshot.Player.Components.Buffs)) {
+            playerHasGracePeriod_ =
+                std::ranges::find(*buffs, "grace_period", &PluginSDK::Buff::Name) != buffs->end();
         }
 
         playerVitals_ = gameSnapshot.Vitals;
@@ -52,52 +47,32 @@ public:
     int PlayerCurrentMP() const { return playerVitalsReady_ ? playerVitals_.CurrentMP : 0; }
     int PlayerMaxMP() const { return playerVitalsReady_ ? playerVitals_.MaxMP : 0; }
 
-    bool PlayerHasGracePeriod() const {
-        if (!playerBuffsReady_) return false;
-        for (const auto& buff : playerBuffs_) {
-            if (buff.Name == "grace_period") return true;
-        }
-        return false;
-    }
+    bool PlayerHasGracePeriod() const { return playerHasGracePeriod_; }
 
-    bool GetOrComputeCursorDistance(
+    void GetOrComputeCursorDistance(
         const PluginSDK::Context& pluginContext,
         const PluginSDK::Entity& entity,
         bool needPx,
         double& outDistSq,
         double& outDistPx) const
     {
-        const uint32_t entityId = entity.Id;
-        auto it = cursorByEntityId_.find(entityId);
-        if (it != cursorByEntityId_.end() && it->second.ready) {
-            outDistSq = it->second.distSq;
-            outDistPx = it->second.distPx;
-            return it->second.w2sOk;
+        auto [entry, inserted] = cursorByEntityId_.try_emplace(entity.Id);
+        auto& distance = entry->second;
+        if (inserted) {
+            float screenX = 0.f;
+            float screenY = 0.f;
+            if (pluginContext.Render.WorldToScreen(
+                    entity.WorldX, entity.WorldY, entity.WorldZ, screenX, screenY)) {
+                const float deltaX = screenX - mouse_.x;
+                const float deltaY = screenY - mouse_.y;
+                distance.squared = static_cast<double>(deltaX * deltaX + deltaY * deltaY);
+                distance.pixels = -1.0; // Calculate pixels only when a rule asks for them.
+            }
         }
 
-        CursorDistCacheEntry entry{};
-        entry.ready = true;
-
-        float screenX = 0.f;
-        float screenY = 0.f;
-        if (mouseReady_ &&
-            pluginContext.Render.WorldToScreen(
-                entity.WorldX, entity.WorldY, entity.WorldZ, screenX, screenY)) {
-            const float deltaX = screenX - mouseX_;
-            const float deltaY = screenY - mouseY_;
-            entry.distSq = static_cast<double>(deltaX * deltaX + deltaY * deltaY);
-            entry.distPx = needPx ? std::sqrt(entry.distSq) : 0.0;
-            entry.w2sOk = true;
-        } else {
-            entry.distSq = 1.0e18;
-            entry.distPx = 1.0e9;
-            entry.w2sOk = false;
-        }
-
-        outDistSq = entry.distSq;
-        outDistPx = entry.distPx;
-        cursorByEntityId_[entityId] = entry;
-        return entry.w2sOk;
+        if (needPx && distance.pixels < 0.0) distance.pixels = std::sqrt(distance.squared);
+        outDistSq = distance.squared;
+        outDistPx = needPx ? distance.pixels : 0.0;
     }
 
     const std::vector<PluginSDK::Buff>* GetOrLoadBuffs(
@@ -118,24 +93,19 @@ public:
     }
 
 private:
-    struct CursorDistCacheEntry {
-        double distSq = 1.0e18;
-        double distPx = 1.0e9;
-        bool   w2sOk = false;
-        bool   ready = false;
+    struct CursorDistance {
+        double squared = 1.0e18;
+        double pixels = 1.0e9;
     };
 
-    bool mouseReady_ = false;
-    float mouseX_ = 0.f;
-    float mouseY_ = 0.f;
+    ImVec2 mouse_{};
 
-    bool playerBuffsReady_ = false;
-    std::vector<PluginSDK::Buff> playerBuffs_;
+    bool playerHasGracePeriod_ = false;
 
     bool playerVitalsReady_ = false;
     PluginSDK::Vitals playerVitals_{};
 
-    mutable std::unordered_map<uint32_t, CursorDistCacheEntry> cursorByEntityId_;
+    mutable std::unordered_map<uint32_t, CursorDistance> cursorByEntityId_;
     mutable std::unordered_map<uintptr_t, std::vector<PluginSDK::Buff>> buffsByComponentAddr_;
 };
 

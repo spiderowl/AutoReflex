@@ -3,14 +3,17 @@
 
 #pragma once
 
-#include "sdk/PluginSDK.h"
+#include "plugin_sdk/PluginSDK.h"
 
 #include <string>
 #include <memory>
 #include <vector>
 #include <cstdint>
 
-#include "exprtk.hpp"
+namespace exprtk {
+template <typename T> class expression;
+template <typename T> class symbol_table;
+}
 
 class CompiledExpression {
 public:
@@ -34,19 +37,20 @@ public:
     bool   PathContainsIdx(int idx) const;
 
 private:
-    void ComputeNeedsFlags();
-    void BindPlayerVitalsFromTickCache() const;
+    struct BuffMatch {
+        bool lookedUp = false;
+        bool found = false;
+        int16_t charges = 0;
+    };
 
-    std::string exprString_;
-    std::string compiledString_;
+    void BindPlayerVitalsFromTickCache() const;
+    BuffMatch FindBuff(int idx) const;
 
     std::vector<std::string> buffNeedles_;
     std::vector<std::string> pathNeedles_;
-    std::vector<std::string> pathNeedlesLower_;
 
     std::unique_ptr<exprtk::expression<double>> expression_;
     std::unique_ptr<exprtk::symbol_table<double>> symbolTable_;
-    std::unique_ptr<exprtk::parser<double>> parser_;
 
     mutable double e_Id;
     mutable double e_IsValid;
@@ -79,8 +83,7 @@ private:
     mutable const PluginSDK::Context* curCtx_ = nullptr;
     mutable const PluginSDK::Entity* curEnt_ = nullptr;
 
-    mutable std::vector<int8_t>  buffResultCache_;
-    mutable std::vector<int16_t> buffValueCache_;
+    mutable std::vector<BuffMatch> buffMatches_;
     mutable std::vector<int8_t>  pathResultCache_;
 
     mutable std::string pathLowerScratch_;
@@ -89,11 +92,8 @@ private:
     mutable bool                       buffsCacheReady_ = false;
     mutable std::vector<PluginSDK::Buff> buffsCache_;
 
-    bool needsCursorPx_  = false;
-    bool needsCursorSq_  = false;
-    bool needsBuffs_     = false;
-    bool needsPath_      = false;
-    bool needsCursorForBuffGate_ = false;
+    bool needsCursor_ = false;
+    bool needsCursorPx_ = false;
 
     const std::vector<PluginSDK::Buff>* GetBuffsDataCached() const;
 };

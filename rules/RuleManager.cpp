@@ -1,7 +1,6 @@
 // AutoReflex - RuleManager.cpp
 
 #include "RuleManager.h"
-#include "Rule.h"
 #include "MonsterCandidateSelection.h"
 #include "../scripting/ScriptEngine.h"
 #include "../storage/RuleStore.h"
@@ -20,7 +19,6 @@ void RuleManager::LoadAndCompileRulesFromStore(Storage::RuleStore& ruleStore)
     for (auto& rule : m_Rules) {
         CompileRuleExpression(rule);
     }
-    SortRulesByEvaluationOrder();
 }
 
 void RuleManager::SortRulesByEvaluationOrder()
@@ -63,59 +61,49 @@ void RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(
     const Core::EvalTickCacheScope tickCacheScope(tickCache);
 
     const auto now = std::chrono::steady_clock::now();
-
-    bool buildHostileCandidates = false;
-    bool buildFriendlyCandidates = false;
-    for (const Rule& rule : m_Rules) {
+    const auto isReady = [now](const Rule& rule) {
         if (!rule.Enabled || !rule.CompiledExpr || !rule.CompiledExpr->HasCompiledExpression()) {
-            continue;
+            return false;
         }
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - rule.LastFired).count();
-        if (elapsedMs < static_cast<long long>(rule.CooldownSec * 1000.0f)) continue;
-
-        if (rule.UsesMonsterScan) {
-            if (rule.Root == RuleRoot::Friendly) buildFriendlyCandidates = true;
-            else buildHostileCandidates = true;
-        }
-    }
+        return elapsedMs >= static_cast<long long>(rule.CooldownSec * 1000.0f);
+    };
 
     static constexpr size_t kMaxCandidates = 100;
     static thread_local std::vector<const PluginSDK::Entity*> hostileMonsters;
     static thread_local std::vector<const PluginSDK::Entity*> friendlyMonsters;
-    BuildClosestMonsterCandidateListsForSnapshot(
-        gameSnapshot,
-        kMaxCandidates,
-        buildHostileCandidates,
-        buildFriendlyCandidates,
-        hostileMonsters,
-        friendlyMonsters);
-
+    bool candidatesBuilt = false;
     bool firedAny = false;
     for (Rule& rule : m_Rules) {
         if (firedAny) {
             rule.LastEvalResult = false;
             continue;
         }
-        if (!rule.Enabled) continue;
-        if (!rule.CompiledExpr || !rule.CompiledExpr->HasCompiledExpression()) continue;
-
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - rule.LastFired).count();
-        if (elapsedMs < static_cast<long long>(rule.CooldownSec * 1000.0f)) continue;
-
-        const std::vector<const PluginSDK::Entity*>* scanSet = &hostileMonsters;
-        if (rule.Root == RuleRoot::Friendly) {
-            scanSet = &friendlyMonsters;
-        }
+        if (!isReady(rule)) continue;
 
         bool fired = false;
         if (!rule.UsesMonsterScan) {
             fired = rule.CompiledExpr->EvaluatePlayerCondition(pluginContext);
         } else {
-            if (scanSet->empty()) continue;
+            if (!candidatesBuilt) {
+                bool needHostile = false;
+                bool needFriendly = false;
+                for (const Rule& candidateRule : m_Rules) {
+                    if (!candidateRule.UsesMonsterScan || !isReady(candidateRule)) continue;
+                    if (candidateRule.Root == RuleRoot::Friendly) needFriendly = true;
+                    else needHostile = true;
+                    if (needHostile && needFriendly) break;
+                }
+                BuildClosestMonsterCandidateListsForSnapshot(gameSnapshot, kMaxCandidates,
+                    needHostile, needFriendly, hostileMonsters, friendlyMonsters);
+                candidatesBuilt = true;
+            }
 
-            for (const auto* entity : *scanSet) {
+            const auto& scanSet = rule.Root == RuleRoot::Friendly ? friendlyMonsters : hostileMonsters;
+            if (scanSet.empty()) continue;
+
+            for (const auto* entity : scanSet) {
                 if (rule.CompiledExpr->EvaluateExpressionAgainstEntity(pluginContext, *entity)) {
                     fired = true;
                     break;

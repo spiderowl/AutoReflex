@@ -1,92 +1,15 @@
-// AutoReflex - ShouldExecute.cpp
-
-
-
 #include "ShouldExecute.h"
-
-
 
 namespace AutoReflex {
 
-
-
-bool DetermineWhetherRulesShouldExecute(
-
-    const PluginSDK::Snapshot& gameSnapshot,
-
-    const Core::EvalTickCache& tickCache,
-
-    std::string& outExecutionGateReason)
-
+const char* GetSnapshotBlockReason(const PluginSDK::Snapshot& snapshot)
 {
-
-    if (gameSnapshot.IsTown) {
-
-        outExecutionGateReason = "In town";
-
-        return false;
-
-    }
-
-
-
-    if (gameSnapshot.IsHideout) {
-
-        outExecutionGateReason = "In hideout";
-
-        return false;
-
-    }
-
-
-
-    if (gameSnapshot.IsPaused) {
-
-        outExecutionGateReason = "Game paused";
-
-        return false;
-
-    }
-
-
-
-    if (gameSnapshot.IsSkillTreeVisible) {
-
-        outExecutionGateReason = "Skill tree open";
-
-        return false;
-
-    }
-
-
-
-    if (gameSnapshot.Vitals.HPPercent <= 0) {
-
-        outExecutionGateReason = "Player dead";
-
-        return false;
-
-    }
-
-
-
-    if (tickCache.PlayerHasGracePeriod()) {
-
-        outExecutionGateReason = "Grace period";
-
-        return false;
-
-    }
-
-
-
-    outExecutionGateReason = "Active";
-
-    return true;
-
+    if (snapshot.IsTown) return "In town";
+    if (snapshot.IsHideout) return "In hideout";
+    if (snapshot.IsPaused) return "Game paused";
+    if (snapshot.IsSkillTreeVisible) return "Skill tree open";
+    if (snapshot.Vitals.HPPercent <= 0) return "Player dead";
+    return nullptr;
 }
 
-
-
 } // namespace AutoReflex
-

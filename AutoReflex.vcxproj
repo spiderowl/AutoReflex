@@ -15,6 +15,7 @@
     <ProjectGuid>{E1F2A3B4-5678-4C9D-ABCD-222222222222}</ProjectGuid>
     <RootNamespace>AutoReflex</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <POEFixerSdkRoot>C:\auto_help\AUTO_POE\ExamplePlugin\POEFixer</POEFixerSdkRoot>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
@@ -77,7 +78,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <ExceptionHandling>Sync</ExceptionHandling>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)sdk;$(ProjectDir)imgui;$(ProjectDir)scripting;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(POEFixerSdkRoot);$(ProjectDir);$(ProjectDir)scripting;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 
       <!-- /bigobj: required for some EXPRTK TUs.
            /Zc:inline: drop unreferenced inline COMDATs.
@@ -111,7 +112,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
       <ExceptionHandling>Sync</ExceptionHandling>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)sdk;$(ProjectDir)imgui;$(ProjectDir)scripting;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(POEFixerSdkRoot);$(ProjectDir);$(ProjectDir)scripting;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -123,10 +124,10 @@
   <ItemGroup>
     <ClCompile Include="AutoReflex.cpp" />
     <ClCompile Include="core\ShouldExecute.cpp" />
-    <ClCompile Include="imgui\imgui.cpp" />
-    <ClCompile Include="imgui\imgui_draw.cpp" />
-    <ClCompile Include="imgui\imgui_tables.cpp" />
-    <ClCompile Include="imgui\imgui_widgets.cpp" />
+    <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui.cpp" />
+    <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_draw.cpp" />
+    <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_tables.cpp" />
+    <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_widgets.cpp" />
     <ClCompile Include="rules\MonsterCandidateSelection.cpp" />
     <ClCompile Include="rules\RuleManager.cpp" />
     <ClCompile Include="scripting\ScriptEngineBuffsDebug.cpp" />
@@ -150,12 +151,19 @@
     <ClInclude Include="scripting\ScriptEngineBuffsDebug.h" />
     <ClInclude Include="scripting\ScriptEngineDslPreprocessor.h" />
     <ClInclude Include="scripting\ScriptEngine.h" />
-    <ClInclude Include="sdk\PluginAbi.h" />
-    <ClInclude Include="sdk\PluginSDK.h" />
+    <ClInclude Include="$(POEFixerSdkRoot)\plugin_sdk\PluginAbi.h" />
+    <ClInclude Include="$(POEFixerSdkRoot)\plugin_sdk\PluginI18n.h" />
+    <ClInclude Include="$(POEFixerSdkRoot)\plugin_sdk\PluginInfoWindow.h" />
+    <ClInclude Include="$(POEFixerSdkRoot)\plugin_sdk\PluginSDK.h" />
+    <ClInclude Include="$(POEFixerSdkRoot)\plugin_sdk\PluginUi.h" />
     <ClInclude Include="storage\RuleStore.h" />
     <ClInclude Include="storage\SettingsStore.h" />
     <ClInclude Include="ui\KeyBindings.h" />
     <ClInclude Include="ui\SettingsPanel.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckPOEFixerSdk" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(POEFixerSdkRoot)\plugin_sdk\PluginSDK.h') Or !Exists('$(POEFixerSdkRoot)\imgui\imgui.cpp')"
+           Text="POEFixer SDK files are missing from $(POEFixerSdkRoot). Clone ExamplePlugin or set POEFixerSdkRoot to its POEFixer folder." />
+  </Target>
 </Project>

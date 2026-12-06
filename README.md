@@ -7,6 +7,18 @@ You type a **rule expression** in the Rule editor. If it becomes **true**, AutoR
 
 ---
 
+## Compatibility and build
+
+AutoReflex targets POE2Fixer 366 or newer with Plugin SDK v6 and the host's Dear ImGui 1.93.0. [POEFixer's plugin development guide](https://github.com/POEFixer/FixerWiki/wiki/Plugin-Development-Guide)
+
+Builds use the SDK and ImGui sources from `C:\auto_help\AUTO_POE\ExamplePlugin\POEFixer`. To set up that checkout, run the following command. For a checkout in another location, pass `POEFixerSdkRoot` to MSBuild.
+
+```powershell
+git clone https://github.com/POEFixer/ExamplePlugin.git C:\auto_help\AUTO_POE\ExamplePlugin
+```
+
+Build `AutoReflex.sln` as **Release | x64** with Visual Studio 2022, the v143 C++ toolset, and the Windows SDK. The output is `x64\Release\Plugins\AutoReflex\AutoReflex.dll`. Install the DLL at `Plugins\AutoReflex\AutoReflex.dll` next to the host executable. To upgrade an existing install, replace the DLL and keep its `rules/` and `config/` folders.
+
 ## Quick start (copy / paste)
 
 **1) Cast when an enemy is near your cursor**
