@@ -2,7 +2,6 @@
 // Lifecycle + DrawUI orchestration.
 
 #include "AutoReflex.h"
-#include "core/ShouldExecute.h"
 #include "game/KeySender.h"
 #include "rules/RuleManager.h"
 #include "storage/RuleStore.h"
@@ -11,7 +10,22 @@
 #include "ui/SettingsPanel.h"
 
 #include <imgui/imgui.h>
+#include <chrono>
 #include <filesystem>
+
+namespace {
+
+const char* GetSnapshotBlockReason(const PluginSDK::Snapshot& snapshot)
+{
+    if (snapshot.IsTown) return "In town";
+    if (snapshot.IsHideout) return "In hideout";
+    if (snapshot.IsPaused) return "Game paused";
+    if (snapshot.IsSkillTreeVisible) return "Skill tree open";
+    if (snapshot.Vitals.HPPercent <= 0) return "Player dead";
+    return nullptr;
+}
+
+} // namespace
 
 bool AutoReflexPlugin::BindImGui() const {
     auto* context = static_cast<ImGuiContext*>(ctx()->ImGuiContext);
@@ -38,7 +52,7 @@ void AutoReflexPlugin::SubscribeToHostEvents() {
     auto& events = const_cast<PluginSDK::EventsService&>(ctx()->Events);
 
     m_AreaChangeToken = events.OnAreaChange([this]() {
-        m_AnimationLock.Reset();
+        if (m_RuleManager) m_RuleManager->ResetAnimationLock();
         m_LastExecutionGateReason = "Area change";
     });
 
@@ -69,7 +83,7 @@ void AutoReflexPlugin::OnEnable(bool /*isGameAttached*/) {
 
     if (!m_RuleStore) {
         m_RuleStore = std::make_unique<AutoReflex::Storage::RuleStore>(
-            (DirectoryPath() / "rules").string());
+            DirectoryPath() / "rules");
     }
 
     if (!m_SettingsStore) {
@@ -80,59 +94,51 @@ void AutoReflexPlugin::OnEnable(bool /*isGameAttached*/) {
 }
 
 void AutoReflexPlugin::OnDisable() {
+    m_LastTestFireResult = nullptr;
     UnsubscribeFromHostEvents();
     SaveSettings();
 }
 
 void AutoReflexPlugin::DrawSettings() {
     if (!BindImGui()) return;
-
     AutoReflex::UI::SettingsPanel::Draw(this);
+}
 
-    if (m_TestFireEnabled && HostCompatible() && !ctx()->Game.IsHostAutomationActive()) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - m_LastTestFire >= std::chrono::milliseconds(static_cast<uint32_t>(m_TestFireCooldownSec * 1000.0f))) {
-            WORD testKey = 'Q';
-            if (m_RuleManager && m_SelectedRuleIndex >= 0 &&
-                m_SelectedRuleIndex < static_cast<int>(m_RuleManager->GetRules().size())) {
-                const auto& selectedRule = m_RuleManager->GetRules()[static_cast<size_t>(m_SelectedRuleIndex)];
-                if (selectedRule.Key > 0) {
-                    testKey = static_cast<WORD>(selectedRule.Key);
-                }
-            }
-            AutoReflex::Game::PressKey(testKey);
-            m_LastTestFire = now;
-        }
-    }
+const char* AutoReflexPlugin::GetInputBlockReason() const {
+    if (!HostCompatible()) return "SDK incompatible";
+    const auto& game = ctx()->Game;
+    if (!game.IsAttached()) return "Not attached";
+    if (!game.IsInGame()) return "Not in game";
+    if (!game.IsForeground()) return "Game not foreground";
+    if (game.IsHostAutomationActive()) return "Host automation active";
+    return nullptr;
+}
+
+const char* AutoReflexPlugin::TryPressKey(uint16_t key) const {
+    if (const char* reason = GetInputBlockReason()) return reason;
+    if (!AutoReflex::Game::PressKey(key)) return "Input not accepted";
+    return nullptr;
 }
 
 void AutoReflexPlugin::DrawUI() {
-    if (!HostCompatible()) {
-        m_LastExecutionGateReason = "SDK incompatible";
+    if (const char* reason = GetInputBlockReason()) {
+        m_LastExecutionGateReason = reason;
         return;
     }
 
     const PluginSDK::Context& hostContext = *ctx();
-
-    if (!hostContext.Game.IsAttached()) {
-        m_LastExecutionGateReason = "Not attached";
-        return;
-    }
-    if (!hostContext.Game.IsInGame()) {
-        m_LastExecutionGateReason = "Not in game";
-        return;
-    }
-    if (!hostContext.Game.IsForeground()) {
-        m_LastExecutionGateReason = "Game not foreground";
-        return;
-    }
-    if (hostContext.Game.IsHostAutomationActive()) {
-        m_LastExecutionGateReason = "Host automation active";
-        return;
-    }
-
-    if (m_AnimationLock.IsLocked()) {
+    if (m_RuleManager && m_RuleManager->IsAnimationLocked()) {
         m_LastExecutionGateReason = "Animation wait";
+        return;
+    }
+
+    using AutoReflex::Rules::ReadyRuleScope;
+    const auto evaluationTime = std::chrono::steady_clock::now();
+    const auto readyScope = m_RuleManager
+        ? m_RuleManager->GetReadyRuleScope(evaluationTime)
+        : ReadyRuleScope::None;
+    if (!m_ShowGateReason && readyScope == ReadyRuleScope::None) {
+        m_LastExecutionGateReason = "No ready rules";
         return;
     }
 
@@ -141,33 +147,36 @@ void AutoReflexPlugin::DrawUI() {
         return;
     }
 
-    const PluginSDK::Snapshot snapshot = hostContext.Game.GetSnapshot(PluginSDK::EntityType::Monster);
-    if (const char* blockReason = AutoReflex::GetSnapshotBlockReason(snapshot)) {
+    const auto entityType = readyScope == ReadyRuleScope::Monster
+        ? PluginSDK::EntityType::Monster
+        : PluginSDK::EntityType::Player;
+    const PluginSDK::Snapshot snapshot = hostContext.Game.GetSnapshot(entityType);
+    if (const char* blockReason = GetSnapshotBlockReason(snapshot)) {
         m_LastExecutionGateReason = blockReason;
         return;
     }
 
-    AutoReflex::Core::EvalTickCache tickCache;
-    tickCache.BeginTick(hostContext, snapshot);
-    if (tickCache.PlayerHasGracePeriod()) {
+    m_EvalTickCache.BeginTick(hostContext, snapshot);
+    if (m_EvalTickCache.PlayerHasGracePeriod()) {
         m_LastExecutionGateReason = "Grace period";
         return;
     }
 
-    if (m_RuleManager) {
+    m_LastExecutionGateReason = "Active";
+    if (readyScope != ReadyRuleScope::None) {
         m_RuleManager->EvaluateRulesAgainstSnapshotUntilFirstFire(
-            hostContext,
             snapshot,
-            tickCache,
-            m_AnimationLock,
-            [](const AutoReflex::Rules::Rule& rule) {
-                if (rule.Key > 0) {
-                    AutoReflex::Game::PressKey(static_cast<WORD>(rule.Key));
+            evaluationTime,
+            m_EvalTickCache,
+            [this](const AutoReflex::Rules::Rule& rule) {
+                if (const char* reason = TryPressKey(rule.Key)) {
+                    m_LastExecutionGateReason = reason;
+                    return false;
                 }
+                m_LastExecutionGateReason = "Active";
+                return true;
             });
     }
-
-    m_LastExecutionGateReason = "Active";
 }
 
 void AutoReflexPlugin::SaveSettings() {
@@ -184,7 +193,9 @@ void AutoReflexPlugin::LoadSettings() {
     if (m_SettingsStore) m_SettingsStore->LoadSettingsFromDisk();
 
     if (m_RuleStore && m_RuleManager) {
-        m_RuleManager->LoadAndCompileRulesFromStore(*m_RuleStore);
+        std::vector<std::string> errors;
+        m_RuleManager->LoadAndCompileRulesFromStore(*m_RuleStore, errors);
+        for (const auto& error : errors) ctx()->Log.Warn(error.c_str());
     }
 }
 

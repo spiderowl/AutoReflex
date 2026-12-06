@@ -12,13 +12,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace AutoReflex {
 namespace UI {
 
-Rules::Rule SettingsPanel::CreateNewRule(const std::string& name) {
+Rules::Rule SettingsPanel::CreateNewRule() {
     Rules::Rule rule;
-    rule.Name        = name;
     rule.Enabled     = false;
     rule.Key         = static_cast<uint16_t>('Q');
     rule.CooldownSec = 1.0f;
@@ -68,22 +68,28 @@ void SettingsPanel::DrawGeneralTab(AutoReflexPlugin* plugin) {
 
     ImGui::Spacing();
     {
-        const char* testFireKeyName = "Q";
+        uint16_t testKey = 'Q';
         if (plugin->m_SelectedRuleIndex >= 0 && plugin->m_RuleManager) {
             const auto& rules = plugin->m_RuleManager->GetRules();
             if (plugin->m_SelectedRuleIndex < static_cast<int>(rules.size())) {
                 const uint16_t selectedKey = rules[static_cast<size_t>(plugin->m_SelectedRuleIndex)].Key;
                 if (selectedKey > 0) {
-                    testFireKeyName = KeyBindings::LabelForVirtualKey(selectedKey);
+                    testKey = selectedKey;
                 }
             }
         }
-        char testFireCheckboxLabel[64];
-        std::snprintf(testFireCheckboxLabel, sizeof(testFireCheckboxLabel), "Test Fire (%s)", testFireKeyName);
-        ImGui::Checkbox(testFireCheckboxLabel, &plugin->m_TestFireEnabled);
+        char buttonLabel[64];
+        std::snprintf(buttonLabel, sizeof(buttonLabel), "Test Fire (%s)###TestFire",
+            KeyBindings::LabelForVirtualKey(testKey));
+        if (ImGui::Button(buttonLabel)) {
+            const char* reason = plugin->TryPressKey(testKey);
+            plugin->m_LastTestFireResult = reason ? reason : "Input sent";
+        }
     }
-    ImGui::SameLine();
-    ImGui::Text("Cooldown: %.1fms", plugin->m_TestFireCooldownSec * 1000.f);
+    if (plugin->m_LastTestFireResult) {
+        ImGui::SameLine();
+        ImGui::TextUnformatted(plugin->m_LastTestFireResult);
+    }
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -105,6 +111,11 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
     }
 
     auto& rules = plugin->m_RuleManager->GetRules();
+    const auto nameInUse = [&rules](const std::string& name, const Rules::Rule* except = nullptr) {
+        return std::ranges::any_of(rules, [&](const Rules::Rule& rule) {
+            return &rule != except && _stricmp(rule.Name.c_str(), name.c_str()) == 0;
+        });
+    };
 
     const float totalW = ImGui::GetContentRegionAvail().x - rightMargin;
     const float listLeftW  = totalW * 0.5f;
@@ -170,7 +181,7 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
     ImGui::SameLine();
     ImGui::BeginChild("CompileOutputPanel", ImVec2(listRightW, listH), true);
 
-    static std::string lastRenameError;
+    static const char* ruleFileError = nullptr;
 
     auto isValidRuleName = [](const std::string& s) -> bool {
         if (s.empty()) return false;
@@ -215,19 +226,21 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
             const std::string oldName = selectedRule->Name;
             if (!newName.empty() && newName != oldName) {
                 if (!isValidRuleName(newName)) {
-                    lastRenameError = "Invalid rule name (file name unsafe). Avoid <>:\"/\\|?* and trailing dot/space.";
-                } else {
-                    bool renamed = false;
-                    if (plugin->m_RuleStore) {
-                        renamed = plugin->m_RuleStore->RenameRuleOnDisk(oldName, newName);
-                    }
-                    if (renamed) {
-                        lastRenameError.clear();
-                        selectedRule->Name = newName;
-                        if (plugin->m_RuleStore) plugin->m_RuleStore->SaveRule(*selectedRule);
+                    ruleFileError = "Invalid rule name (file name unsafe). Avoid <>:\"/\\|?* and trailing dot/space.";
+                } else if (nameInUse(newName, selectedRule)) {
+                    ruleFileError = "A rule with that name already exists.";
+                } else if (plugin->m_RuleStore && plugin->m_RuleStore->RenameRuleOnDisk(oldName, newName)) {
+                    selectedRule->Name = newName;
+                    if (plugin->m_RuleStore->SaveRule(*selectedRule)) {
+                        ruleFileError = nullptr;
                     } else {
-                        lastRenameError = "Rename failed (name already exists or file is locked).";
+                        if (plugin->m_RuleStore->RenameRuleOnDisk(newName, oldName)) {
+                            selectedRule->Name = oldName;
+                        }
+                        ruleFileError = "Could not save the renamed rule.";
                     }
+                } else {
+                    ruleFileError = "Rename failed (name already exists or file is locked).";
                 }
             }
         }
@@ -287,9 +300,6 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
             ImGui::EndCombo();
         }
 
-        if (!lastRenameError.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", lastRenameError.c_str());
-        }
     }
     ImGui::EndChild();
 
@@ -331,18 +341,24 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
 
     // Toolbar
     const ImVec2 toolbarBtnSize(80.0f, 0.0f);
-    if (ImGui::Button("New", toolbarBtnSize)) {
-        std::string newName = "New Rule";
-        int counter = 1;
-        for (const auto& r : rules) {
-            if (r.Name.find("New Rule") == 0) ++counter;
-        }
-        newName += std::to_string(counter);
-        auto rule = CreateNewRule(newName);
+    if (ImGui::Button("New", toolbarBtnSize) && plugin->m_RuleStore) {
+        auto rule = CreateNewRule();
         rule.Order = static_cast<int>(rules.size());
-        rules.push_back(std::move(rule));
-        if (plugin->m_RuleStore) plugin->m_RuleStore->SaveRule(rules.back());
-        plugin->m_SelectedRuleIndex = static_cast<int>(rules.size()) - 1;
+        plugin->m_RuleManager->CompileRuleExpression(rule);
+        for (size_t suffix = 1; ; ++suffix) {
+            rule.Name = "New Rule" + std::to_string(suffix);
+            if (nameInUse(rule.Name)) continue;
+            const auto result = plugin->m_RuleStore->CreateRule(rule);
+            if (result == Storage::RuleWriteResult::NameInUse) continue;
+            if (result == Storage::RuleWriteResult::Saved) {
+                rules.push_back(std::move(rule));
+                plugin->m_SelectedRuleIndex = static_cast<int>(rules.size()) - 1;
+                ruleFileError = nullptr;
+            } else {
+                ruleFileError = "Could not create the rule file.";
+            }
+            break;
+        }
     }
     ImGui::SameLine();
     static bool confirmDeleteOpen = false;
@@ -392,6 +408,10 @@ void SettingsPanel::DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargi
 
     ImGui::Separator();
     ImGui::Spacing();
+
+    if (ruleFileError) {
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", ruleFileError);
+    }
 
     if (confirmDeleteOpen) {
         if (ImGui::BeginPopupModal("Delete Rule?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {

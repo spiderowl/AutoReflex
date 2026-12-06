@@ -4,9 +4,8 @@
 
 #include "Rule.h"
 
-#include "../core/AnimationLock.h"
-#include "../core/EvalTickCache.h"
 
+#include <chrono>
 #include <vector>
 #include <functional>
 #include <string>
@@ -19,21 +18,26 @@ namespace AutoReflex { namespace Storage { class RuleStore; }}
 namespace AutoReflex {
 namespace Rules {
 
+enum class ReadyRuleScope { None, Player, Monster };
+
 class RuleManager {
 public:
     RuleManager();
     ~RuleManager();
 
-    void LoadAndCompileRulesFromStore(Storage::RuleStore& ruleStore);
+    void LoadAndCompileRulesFromStore(Storage::RuleStore& ruleStore, std::vector<std::string>& errors);
 
     void CompileRuleExpression(Rule& rule);
 
+    ReadyRuleScope GetReadyRuleScope(std::chrono::steady_clock::time_point evaluationTime) const;
+    bool IsAnimationLocked() const { return std::chrono::steady_clock::now() < m_AnimationLockUntil; }
+    void ResetAnimationLock() { m_AnimationLockUntil = {}; }
+
     void EvaluateRulesAgainstSnapshotUntilFirstFire(
-        const PluginSDK::Context& pluginContext,
         const PluginSDK::Snapshot& gameSnapshot,
-        Core::EvalTickCache& tickCache,
-        Core::AnimationLock& animationLock,
-        const std::function<void(const Rule&)>& onRuleFired);
+        std::chrono::steady_clock::time_point evaluationTime,
+        const Core::EvalTickCache& tickCache,
+        const std::function<bool(const Rule&)>& tryFireRule);
 
     void SortRulesByEvaluationOrder();
 
@@ -42,6 +46,7 @@ public:
 
 private:
     std::vector<Rule> m_Rules;
+    std::chrono::steady_clock::time_point m_AnimationLockUntil{};
 };
 
 } // namespace Rules

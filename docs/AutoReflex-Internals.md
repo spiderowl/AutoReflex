@@ -23,15 +23,17 @@ The plugin uses a **two-stage gate** before doing any expensive work:
    - `HostCompatible()` confirms the SDK ABI is available
    - `Game.IsAttached()`, `IsInGame()`, `IsForeground()`
    - `Game.IsHostAutomationActive()` pauses AutoReflex while POEFixer is driving game input
-   - `AnimationLock` has elapsed (`WaitAfterPressMs` after a keypress)
+   - The post-keypress wait has elapsed (`WaitAfterPressMs`)
+   - With execution-gate diagnostics hidden, at least one rule is enabled, compiled, and past its cooldown
    - The overlay ImGui context is available
 2. **Eval tick** — after cheap gates pass:
-   - `Game.GetSnapshot(EntityType::Monster)` supplies player and area state plus the monster entities used by rules
+   - `Game.GetSnapshot()` uses the monster filter when a monster rule is ready and the player filter otherwise. Each filter retains player and area state. The SDK still walks the host entity list and only materializes matching entities.
+   - The snapshot filter and rule evaluation share one cooldown timestamp so a rule that becomes ready during the snapshot is picked up on the next tick
    - `GetSnapshotBlockReason()` checks town, hideout, pause, the skill tree, and player death
-   - `EvalTickCache::BeginTick()` captures the cursor and checks the player grace buff after those gates pass
+   - `EvalTickCache::BeginTick()` clears the previous tick's entries, reuses the cache tables, and checks the player grace buff after those gates pass
    - `RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(...)`
 
-- At most one rule fires per evaluation tick. A rule must also satisfy its own cooldown.
+- At most one input press is accepted per evaluation tick. Unbound rules and rejected input leave later rules eligible. A rule's cooldown starts when Windows accepts the press.
 - The host controls snapshot freshness through its Performance settings.
 - After a rule fires, its `WaitAfterPressMs` sets the animation lock for all subsequent rule evaluation.
 
@@ -42,21 +44,20 @@ The plugin uses a **two-stage gate** before doing any expensive work:
 - `AutoReflex.cpp` / `AutoReflex.h`
   - plugin lifecycle (`OnEnable`, `OnDisable`, `DrawUI`, `DrawSettings`)
   - cheap pre-snapshot gates, animation lock, event subscriptions
+  - snapshot gates for town, hideout, pause, the skill tree, and player death
   - `OnAreaChange` → reset animation lock; `OnGameDetached` → save settings
 
-- `core/AnimationLock.h` — post-keypress wait (`WaitAfterPressMs`)
 - `core/EvalTickCache.h` — per-tick shared caches (mouse, W2S, buff reads, grace period)
-- `core/ShouldExecute.cpp` — snapshot-level gates (town, pause, skill tree, dead, grace)
 
 - `rules/RuleManager.cpp`
   - loads rules, compiles them, evaluates in `Order`
   - builds hostile/friendly candidate lists **only when enabled rules need them**
-  - engages animation lock when a rule fires
+  - tracks the post-keypress animation wait alongside rule cooldowns
 
 - `scripting/ScriptEngine.{h,cpp}`
   - `CompiledExpression`: compile + evaluate via EXPRTK
   - DSL preprocessing via `ScriptEngineDslPreprocessor`
-  - uses `EvalTickCache` for cursor distance and buff reads across rules on the same tick
+  - receives the shared `EvalTickCache` for player vitals, cursor distance, and buff reads
 - `storage/` loads and saves rules in `rules/*.json` and plugin preferences in `config/settings.json` under the plugin directory.
 - `ui/SettingsPanel.cpp` edits rules and reports compilation errors. `game/KeySender.h` sends the selected virtual key when a rule fires.
 
@@ -69,18 +70,18 @@ The plugin uses a **two-stage gate** before doing any expensive work:
 From `rules/Rule.h`:
 
 - **User fields (persisted)**: `Name`, `Enabled`, `Key`, `CooldownSec`, `WaitAfterPressMs`, `Order`, `ScriptBody`
-- **Runtime fields**: `CompiledExpr`, `CompileError`, `LastEvalResult`, `LastFired`, `EverFired`, `Root`
+- **Runtime fields**: `CompiledExpr`, `CompileError`, `LastEvalResult`, `LastFired`, `EverFired`
 
 ### `RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(...)`
 
 Hot-path structure:
 
 1. Evaluate eligible rules in `Order`. Player rules can fire before any candidate selection runs.
-2. When the first eligible monster rule is reached, build the needed candidate lists once for the tick, capped at `kMaxCandidates`.
+2. When the first eligible monster rule is reached, build the needed candidate lists once for the tick.
    - `EntityType::Monster`, valid, alive, awake, inner/outer zone
-   - closest subset selected by squared grid distance to the player
    - split by `Reaction` (0 hostile, 2 friendly)
-3. Monster rules test candidates in the matching list. The first firing rule calls `onRuleFired`, starts its cooldown, and engages the animation lock.
+3. Monster queries count matches in their respective lists. Rules that use raw entity fields outside a query evaluate per candidate, preserving same-entity conditions.
+4. A rule that matches calls `tryFireRule`. An accepted press starts its cooldown and engages the animation lock.
 
 Candidate vectors are `thread_local` and reused each tick to avoid allocations.
 
@@ -92,7 +93,7 @@ Rules are EXPRTK double expressions (non-zero = true).
 
 ### Compile stage
 
-- Preprocess DSL (`monsterCount` / `friendlyMonsterCount` chains) → pure EXPRTK
+- Preprocess each `monsterCount` / `friendlyMonsterCount` chain into a separate ExprTk filter referenced by the main expression
 - Intern buff and path names for the registered rule functions.
 - Keep the compiled expression and its symbols after compilation. The parser is local to the compile step.
 - Compute internal needs flags at compile time to skip unused host calls during evaluation
@@ -101,7 +102,8 @@ Rules are EXPRTK double expressions (non-zero = true).
 
 - Bind `PluginSDK::Entity` fields to `e_*` variables
 - **Cursor distance**: via `EvalTickCache::GetOrComputeCursorDistance` (shared W2S per entity per tick)
-- **Buff reads**: via `EvalTickCache::GetOrLoadBuffs` using `entity.Components.Buffs`
+- **Buff reads**: via `EvalTickCache::GetOrLoadBuffs` using `entity.Components.Buffs`. Stack filters prefer the SDK's aggregated buffs and can sum raw instances already in the cache.
+- Generated monster filters check basic attributes before projecting to screen, matching paths, or reading buffs. Rules that reference the raw cursor distance variables bind those values before evaluation.
 - Per-evaluation memoization inside `CompiledExpression` for buff/path results on one entity
 
 ### Grace period
@@ -126,7 +128,7 @@ Unsubscribe in `OnDisable` via stored `EventsService::Token`s.
 ## Settings / UI
 
 - `ShowGateReason` — dev toggle showing `m_LastExecutionGateReason` (persisted in `config/settings.json`)
-- Test Fire uses the selected rule's key and defaults to Q when no key is selected. It pauses while POEFixer is driving game input.
+- Test Fire sends one press using the selected rule's binding and defaults to Q. It shares the attachment, foreground, and host automation checks used immediately before a normal rule sends input.
 - Host SDK incompatibility banner when `HostCompatible()` is false
 
 ---
@@ -135,5 +137,5 @@ Unsubscribe in `OnDisable` via stored `EventsService::Token`s.
 
 - Enable **Show execution gate (dev)** to see why rules aren't running (`In town`, `Animation wait`, etc.).
 - If buff checks seem wrong, create `<pluginDir>/config/enable_buffs_dump.txt` for buff debug logging.
-- Keep `.nearCursor(...)` radii tight; prefer cheap filters before buff predicates.
+- Keep `.nearCursor(...)` radii tight. The compiled query checks cursor distance before matching buffs.
 - After area changes, animation lock resets automatically.

@@ -19,7 +19,7 @@ private:
     static void DrawRulesCombined(AutoReflexPlugin* plugin, float rightMargin);
 
     // Create a new rule with defaults
-    static AutoReflex::Rules::Rule CreateNewRule(const std::string& name);
+    static AutoReflex::Rules::Rule CreateNewRule();
 };
 
 } // namespace UI

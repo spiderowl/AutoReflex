@@ -10,7 +10,6 @@
 
 #include <imgui/imgui.h>
 
-#include <cmath>
 #include <string>
 #include <algorithm>
 
@@ -19,8 +18,7 @@ using expression_t   = exprtk::expression<double>;
 using parser_t       = exprtk::parser<double>;
 
 CompiledExpression::CompiledExpression()
-    : expression_(std::make_unique<expression_t>())
-    , symbolTable_(std::make_unique<symbol_table_t>())
+    : symbolTable_(std::make_unique<symbol_table_t>())
 {
     symbolTable_->add_variable("e_Id",            e_Id);
     symbolTable_->add_variable("e_IsValid",       e_IsValid);
@@ -51,7 +49,6 @@ CompiledExpression::CompiledExpression()
     symbolTable_->add_variable("p_MaxMP",     p_MaxMP);
 
     symbolTable_->add_constants();
-    expression_->register_symbol_table(*symbolTable_);
 }
 
 CompiledExpression::~CompiledExpression() = default;
@@ -59,6 +56,15 @@ CompiledExpression::~CompiledExpression() = default;
 namespace {
 
 thread_local const CompiledExpression* tl_expr = nullptr;
+
+class ActiveExpression {
+public:
+    explicit ActiveExpression(const CompiledExpression* expression) : previous_(tl_expr) { tl_expr = expression; }
+    ~ActiveExpression() { tl_expr = previous_; }
+
+private:
+    const CompiledExpression* previous_;
+};
 
 double HasBuffIdxThunk(double idx) {
     if (!tl_expr) return 0.0;
@@ -68,13 +74,9 @@ double HasBuffValueIdxThunk(double idx) {
     if (!tl_expr) return 0.0;
     return tl_expr->HasBuffValueIdx(static_cast<int>(idx));
 }
-double HasBuffIdxGateThunk(double idx, double limitSq) {
+double BuffValueEqualsIdxThunk(double idx, double value) {
     if (!tl_expr) return 0.0;
-    return tl_expr->HasBuffIdxGate(static_cast<int>(idx), limitSq) ? 1.0 : 0.0;
-}
-double HasBuffValueIdxGateThunk(double idx, double limitSq) {
-    if (!tl_expr) return 0.0;
-    return tl_expr->HasBuffValueIdxGate(static_cast<int>(idx), limitSq);
+    return tl_expr->BuffValueEqualsIdx(static_cast<int>(idx), value) ? 1.0 : 0.0;
 }
 double PathContainsIdxThunk(double idx) {
     if (!tl_expr) return 0.0;
@@ -91,6 +93,19 @@ void LowerAsciiInPlace(std::string& s) {
 
 } // anonymous namespace
 
+double CompiledExpression::CursorInRangeThunk(double radius)
+{
+    return tl_expr && radius >= 0.0 && radius < 1.0e9 &&
+        tl_expr->CursorDistanceSquared() <= radius * radius;
+}
+
+double CompiledExpression::CountMonstersThunk(double index)
+{
+    if (!tl_expr || tl_expr->evaluatingQuery_ ||
+        !(index >= 0 && index < static_cast<double>(tl_expr->monsterQueries_.size()))) return 0.0;
+    return tl_expr->CountMonsters(static_cast<size_t>(index));
+}
+
 void ScriptEngine::SetBuffsDumpPath(const std::string& path)
 {
     AutoReflex::Scripting::Internal::SetBuffsDebugDumpFilePath(path);
@@ -101,87 +116,112 @@ void ScriptEngine::SetBuffsDumpEnabled(bool enabled)
     AutoReflex::Scripting::Internal::SetBuffsDebugDumpEnabled(enabled);
 }
 
-void CompiledExpression::BindPlayerVitalsFromTickCache() const
+void CompiledExpression::BindPlayerVitals() const
 {
-    if (const AutoReflex::Core::EvalTickCache* tickCache = AutoReflex::Core::g_ActiveEvalTickCache) {
-        p_HPPercent  = static_cast<double>(tickCache->PlayerHPPercent());
-        p_ESPercent  = static_cast<double>(tickCache->PlayerESPercent());
-        p_MPPercent  = static_cast<double>(tickCache->PlayerMPPercent());
-        p_CurrentHP  = static_cast<double>(tickCache->PlayerCurrentHP());
-        p_MaxHP      = static_cast<double>(tickCache->PlayerMaxHP());
-        p_CurrentES  = static_cast<double>(tickCache->PlayerCurrentES());
-        p_MaxES      = static_cast<double>(tickCache->PlayerMaxES());
-        p_CurrentMP  = static_cast<double>(tickCache->PlayerCurrentMP());
-        p_MaxMP      = static_cast<double>(tickCache->PlayerMaxMP());
-        return;
-    }
-
-    p_HPPercent = 100.0;
-    p_ESPercent = 100.0;
-    p_MPPercent = 100.0;
-    p_CurrentHP = 0.0;
-    p_MaxHP = 0.0;
-    p_CurrentES = 0.0;
-    p_MaxES = 0.0;
-    p_CurrentMP = 0.0;
-    p_MaxMP = 0.0;
-}
-
-bool CompiledExpression::EvaluatePlayerCondition(
-    const PluginSDK::Context& pluginContext) const
-{
-    if (!expression_) return false;
-
-    tl_expr = this;
-    curCtx_ = &pluginContext;
-    curEnt_ = nullptr;
-    BindPlayerVitalsFromTickCache();
-
-    return expression_->value() != 0.0;
+    const auto& vitals = tickCache_->PlayerVitals();
+    p_HPPercent = vitals.HPPercent;
+    p_ESPercent = vitals.ESPercent;
+    p_MPPercent = vitals.MPPercent;
+    p_CurrentHP = vitals.CurrentHP;
+    p_MaxHP     = vitals.MaxHP;
+    p_CurrentES = vitals.CurrentES;
+    p_MaxES     = vitals.MaxES;
+    p_CurrentMP = vitals.CurrentMP;
+    p_MaxMP     = vitals.MaxMP;
 }
 
 bool CompiledExpression::CompileExpressionString(
-    const std::string& rawExpressionString,
-    std::string& outErrorMessage)
+    const std::string& rawExpressionString, std::string& outErrorMessage)
 {
-    std::string translated;
-    buffNeedles_.clear();
-    pathNeedles_.clear();
-    if (!AutoReflex::Scripting::Internal::PreprocessUserExpressionStringToExprtkExpressionString(
-            rawExpressionString, translated, buffNeedles_, pathNeedles_, outErrorMessage)) {
+    expression_.reset();
+    monsterQueries_.clear();
+    AutoReflex::Scripting::Internal::PreprocessedRule rule;
+    if (!AutoReflex::Scripting::Internal::PreprocessRule(rawExpressionString, rule, outErrorMessage)) {
         return false;
     }
-
+    buffNeedles_ = std::move(rule.BuffNames);
+    pathNeedles_ = std::move(rule.PathNames);
     for (auto& needle : pathNeedles_) LowerAsciiInPlace(needle);
 
-    symbolTable_->add_function("hasBuffIdx",      &HasBuffIdxThunk);
+    symbolTable_->add_function("hasBuffIdx", &HasBuffIdxThunk);
     symbolTable_->add_function("hasBuffValueIdx", &HasBuffValueIdxThunk);
-    symbolTable_->add_function("hasBuffIdxGate",      &HasBuffIdxGateThunk);
-    symbolTable_->add_function("hasBuffValueIdxGate", &HasBuffValueIdxGateThunk);
+    symbolTable_->add_function("buffValueEqualsIdx", &BuffValueEqualsIdxThunk);
     symbolTable_->add_function("pathContainsIdx", &PathContainsIdxThunk);
+    symbolTable_->add_function("cursorInRange", &CursorInRangeThunk);
+    symbolTable_->add_function("autoReflexMonsterCount", &CountMonstersThunk);
 
     parser_t parser;
-    if (!parser.compile(translated, *expression_)) {
-        outErrorMessage = "Expression compilation failed. Translated: " + translated;
+    auto expression = std::make_unique<expression_t>();
+    expression->register_symbol_table(*symbolTable_);
+    if (!parser.compile(rule.Expression, *expression)) {
+        outErrorMessage = parser.error() + "\nTranslated: " + rule.Expression;
         return false;
     }
 
-    needsCursorPx_ = translated.find("e_CursorDistPx") != std::string::npos;
-    needsCursor_ = needsCursorPx_ || translated.find("e_CursorDistSq") != std::string::npos
-        || translated.find("hasBuffIdxGate(") != std::string::npos
-        || translated.find("hasBuffValueIdxGate(") != std::string::npos;
+    usesEntityContext_ = rule.UsesEntityContext;
+    needsHostileMonsters_ = needsFriendlyMonsters_ = usesEntityContext_ && rule.MonsterQueries.empty();
+    std::string cursorSymbols = rule.Expression;
+    for (const auto& query : rule.MonsterQueries) {
+        auto predicate = std::make_unique<expression_t>();
+        predicate->register_symbol_table(*symbolTable_);
+        if (!parser.compile(query.Predicate, *predicate)) {
+            outErrorMessage = parser.error() + "\nMonster filter: " + query.Predicate;
+            return false;
+        }
+        monsterQueries_.push_back({std::move(predicate), query.Friendly});
+        (query.Friendly ? needsFriendlyMonsters_ : needsHostileMonsters_) = true;
+        cursorSymbols += query.Predicate;
+    }
+    LowerAsciiInPlace(cursorSymbols);
+    needsCursorPx_ = cursorSymbols.find("e_cursordistpx") != std::string::npos;
+    usesCursorVariables_ = needsCursorPx_ || cursorSymbols.find("e_cursordistsq") != std::string::npos;
+
+    // Common standalone presence checks can stop at the first match.
+    std::erase_if(rule.Expression, [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; });
+    stopAfterFirstMatch_ = monsterQueries_.size() == 1 &&
+        (rule.Expression == "autoReflexMonsterCount(0)>0" ||
+         rule.Expression == "autoReflexMonsterCount(0)==0" ||
+         rule.Expression == "autoReflexMonsterCount(0)!=0" ||
+         rule.Expression == "autoReflexMonsterCount(0)>=1" ||
+         rule.Expression == "autoReflexMonsterCount(0)");
+    expression_ = std::move(expression);
     outErrorMessage.clear();
     return true;
 }
 
-bool CompiledExpression::EvaluateExpressionAgainstEntity(
-    const PluginSDK::Context& pluginContext,
-    const PluginSDK::Entity& entity) const
+bool CompiledExpression::Evaluate(
+    const AutoReflex::Core::EvalTickCache& tickCache, MonsterCandidates hostile, MonsterCandidates friendly) const
 {
     if (!expression_) return false;
 
-    tl_expr = this;
+    const ActiveExpression active(this);
+    tickCache_ = &tickCache;
 
+    bool matched = false;
+    if (usesEntityContext_) {
+        const auto matches = [&](const PluginSDK::Entity* entity) {
+            BindPlayerVitals();
+            BindEntity(*entity);
+            return EvaluateEntityPredicate(*expression_);
+        };
+        matched = (needsHostileMonsters_ && std::ranges::any_of(hostile, matches)) ||
+            (needsFriendlyMonsters_ && std::ranges::any_of(friendly, matches));
+    } else {
+        hostileCandidates_ = hostile;
+        friendlyCandidates_ = friendly;
+        monsterCounts_.assign(monsterQueries_.size(), -1);
+        BindPlayerVitals();
+        matched = expression_->value() != 0.0;
+        hostileCandidates_ = {};
+        friendlyCandidates_ = {};
+    }
+    curEnt_ = nullptr;
+    tickCache_ = nullptr;
+    return matched;
+}
+
+void CompiledExpression::BindEntity(const PluginSDK::Entity& entity) const
+{
     e_Id            = static_cast<double>(entity.Id);
     e_IsValid       = entity.IsValid ? 1.0 : 0.0;
     e_Rarity        = static_cast<double>(entity.Rarity);
@@ -198,109 +238,110 @@ bool CompiledExpression::EvaluateExpressionAgainstEntity(
     e_IsSleeping    = entity.IsSleeping ? 1.0 : 0.0;
     e_Reaction      = static_cast<double>(entity.Reaction);
 
-    curCtx_ = &pluginContext;
     curEnt_ = &entity;
-    BindPlayerVitalsFromTickCache();
-    buffsCacheReady_ = false;
-    buffsCache_.clear();
     buffMatches_.assign(buffNeedles_.size(), BuffMatch{});
-
-    const std::vector<PluginSDK::Buff>* dbgPtr = nullptr;
-    const bool dumpEnabled = AutoReflex::Scripting::Internal::GetIsBuffsDebugDumpEnabled();
 
     if (!pathNeedles_.empty()) {
         pathResultCache_.assign(pathNeedles_.size(), -1);
         pathLowerReady_ = false;
     }
 
-    if (needsCursor_) {
-        if (AutoReflex::Core::g_ActiveEvalTickCache) {
-            AutoReflex::Core::g_ActiveEvalTickCache->GetOrComputeCursorDistance(
-                pluginContext,
-                entity,
-                needsCursorPx_,
-                e_CursorDistSq,
-                e_CursorDistPx);
-        } else {
-            float screenX = 0.f;
-            float screenY = 0.f;
-            if (pluginContext.Render.WorldToScreen(
-                    entity.WorldX, entity.WorldY, entity.WorldZ, screenX, screenY)) {
-                const ImVec2 mouse = ImGui::GetMousePos();
-                const float deltaX = screenX - mouse.x;
-                const float deltaY = screenY - mouse.y;
-                e_CursorDistSq = static_cast<double>(deltaX * deltaX + deltaY * deltaY);
-                if (needsCursorPx_) {
-                    e_CursorDistPx = std::sqrt(e_CursorDistSq);
-                }
-            } else {
-                e_CursorDistPx = 1.0e9;
-                e_CursorDistSq = 1.0e18;
-            }
-        }
-    } else {
-        e_CursorDistPx = 1.0e9;
-        e_CursorDistSq = 1.0e18;
-    }
+    e_CursorDistPx = 1.0e9;
+    e_CursorDistSq = 1.0e18;
+    cursorDistanceReady_ = false;
+    if (usesCursorVariables_) CursorDistanceSquared();
 
+}
+
+bool CompiledExpression::EvaluateEntityPredicate(const expression_t& predicate) const
+{
+    const std::vector<PluginSDK::Buff>* dbgPtr = nullptr;
+    const bool dumpEnabled = AutoReflex::Scripting::Internal::GetIsBuffsDebugDumpEnabled();
     if (dumpEnabled && !buffNeedles_.empty()) {
         dbgPtr = GetBuffsDataCached();
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
-            entity,
+            *curEnt_,
             dbgPtr,
             dbgPtr ? "Evaluate" : "Evaluate_NoBuffsAddr");
     }
 
-    const double result = expression_->value();
+    const double result = predicate.value();
 
     if (dumpEnabled && result != 0.0) {
         if (!dbgPtr && !buffNeedles_.empty()) {
             dbgPtr = GetBuffsDataCached();
         }
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(
-            entity, dbgPtr, "Evaluate_TRUE");
+            *curEnt_, dbgPtr, "Evaluate_TRUE");
     }
 
     return result != 0.0;
 }
 
-const std::vector<PluginSDK::Buff>* CompiledExpression::GetBuffsDataCached() const
+double CompiledExpression::CountMonsters(size_t index) const
 {
-    if (!curCtx_ || !curEnt_) return nullptr;
-
-    const uintptr_t buffsAddr = curEnt_->Components.Buffs;
-    if (buffsAddr == 0) return nullptr;
-
-    if (const auto* tickCache = AutoReflex::Core::g_ActiveEvalTickCache) {
-        return tickCache->GetOrLoadBuffs(*curCtx_, buffsAddr);
+    const auto& query = monsterQueries_[index];
+    if (curEnt_) {
+        // Raw entity rules test their DSL filters on the same bound entity.
+        evaluatingQuery_ = true;
+        const bool matches = query.Predicate->value() != 0.0;
+        evaluatingQuery_ = false;
+        return matches;
     }
 
-    if (!buffsCacheReady_) {
-        buffsCache_ = curCtx_->Components.EnumerateBuffs(buffsAddr);
-        buffsCacheReady_ = true;
-    }
+    auto& count = monsterCounts_[index];
+    if (count >= 0) return count;
 
-    return &buffsCache_;
+    count = 0;
+    evaluatingQuery_ = true;
+    const auto candidates = query.Friendly ? friendlyCandidates_ : hostileCandidates_;
+    for (const auto* entity : candidates) {
+        BindEntity(*entity);
+        if (EvaluateEntityPredicate(*query.Predicate)) {
+            ++count;
+            if (stopAfterFirstMatch_) break;
+        }
+    }
+    curEnt_ = nullptr;
+    evaluatingQuery_ = false;
+    return count;
 }
 
-CompiledExpression::BuffMatch CompiledExpression::FindBuff(int idx) const
+double CompiledExpression::CursorDistanceSquared() const
 {
-    if (!curCtx_ || !curEnt_ || idx < 0 || static_cast<size_t>(idx) >= buffMatches_.size()) {
+    if (!curEnt_) return 1.0e18;
+    if (!cursorDistanceReady_) {
+        tickCache_->GetOrComputeCursorDistance(
+            *curEnt_, needsCursorPx_, e_CursorDistSq, e_CursorDistPx);
+        cursorDistanceReady_ = true;
+    }
+    return e_CursorDistSq;
+}
+
+const std::vector<PluginSDK::Buff>* CompiledExpression::GetBuffsDataCached(bool preferAggregated) const
+{
+    return curEnt_ ? tickCache_->GetOrLoadBuffs(curEnt_->Components.Buffs, preferAggregated) : nullptr;
+}
+
+CompiledExpression::BuffMatch CompiledExpression::FindBuff(int idx, bool preferAggregated) const
+{
+    if (!tickCache_ || !curEnt_ || idx < 0 || static_cast<size_t>(idx) >= buffMatches_.size()) {
         return {};
     }
 
     auto& match = buffMatches_[idx];
     if (match.lookedUp) return match;
 
-    const auto* buffs = GetBuffsDataCached();
+    const auto* buffs = GetBuffsDataCached(preferAggregated);
     if (!buffs || buffs->empty()) {
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(*curEnt_, nullptr, "ReadBuffsComponent_NoAddr");
     } else {
         AutoReflex::Scripting::Internal::AppendBuffsDebugDumpLine(*curEnt_, buffs, "ReadBuffsComponent");
-        const auto buff = std::ranges::find(*buffs, buffNeedles_[idx], &PluginSDK::Buff::Name);
-        if (buff != buffs->end()) {
-            match.found = true;
-            match.charges = buff->Charges;
+        for (const auto& buff : *buffs) {
+            if (buff.Name == buffNeedles_[idx]) {
+                match.found = true;
+                match.charges += buff.Charges;
+            }
         }
     }
     match.lookedUp = true;
@@ -312,21 +353,15 @@ bool CompiledExpression::HasBuffIdx(int idx) const
     return FindBuff(idx).found;
 }
 
-bool CompiledExpression::HasBuffIdxGate(int idx, double limitSq) const
-{
-    if (e_CursorDistSq > limitSq) return false;
-    return HasBuffIdx(idx);
-}
-
 double CompiledExpression::HasBuffValueIdx(int idx) const
 {
-    return static_cast<double>(FindBuff(idx).charges);
+    return FindBuff(idx, true).charges;
 }
 
-double CompiledExpression::HasBuffValueIdxGate(int idx, double limitSq) const
+bool CompiledExpression::BuffValueEqualsIdx(int idx, double value) const
 {
-    if (e_CursorDistSq > limitSq) return 0.0;
-    return HasBuffValueIdx(idx);
+    const auto match = FindBuff(idx, true);
+    return match.found && match.charges == value;
 }
 
 bool CompiledExpression::PathContainsIdx(int idx) const

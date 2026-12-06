@@ -1,24 +1,55 @@
 // AutoReflex - RuleManager.cpp
 
 #include "RuleManager.h"
-#include "MonsterCandidateSelection.h"
-#include "../scripting/ScriptEngine.h"
+#include "../game/KeySender.h"
 #include "../storage/RuleStore.h"
 
-#include <chrono>
 #include <algorithm>
+#include <chrono>
 
-namespace AutoReflex { namespace Rules {
+namespace AutoReflex::Rules {
+namespace {
+
+bool IsRuleReady(const Rule& rule, std::chrono::steady_clock::time_point now)
+{
+    if (!rule.Enabled || !Game::IsBoundKey(rule.Key) ||
+        !rule.CompiledExpr || !rule.CompiledExpr->HasCompiledExpression()) {
+        return false;
+    }
+    const auto elapsedSeconds = std::chrono::duration<double>(now - rule.LastFired).count();
+    return elapsedSeconds >= rule.CooldownSec;
+}
+
+void BuildMonsterCandidateListsForSnapshot(
+    const PluginSDK::Snapshot& snapshot, bool needHostile, bool needFriendly,
+    std::vector<const PluginSDK::Entity*>& hostile, std::vector<const PluginSDK::Entity*>& friendly)
+{
+    hostile.clear();
+    friendly.clear();
+    for (const auto& entity : snapshot.Entities) {
+        if (entity.EntityType != PluginSDK::EntityType::Monster || !entity.IsValid ||
+            entity.CurrentHP <= 0 || entity.IsSleeping) continue;
+        if (entity.Zone != PluginSDK::NearbyZone::InnerCircle &&
+            entity.Zone != PluginSDK::NearbyZone::OuterCircle) continue;
+
+        if (needHostile && entity.Reaction == 0) hostile.push_back(&entity);
+        if (needFriendly && entity.Reaction == 2) friendly.push_back(&entity);
+    }
+}
+
+} // namespace
 
 RuleManager::RuleManager() = default;
 RuleManager::~RuleManager() = default;
 
-void RuleManager::LoadAndCompileRulesFromStore(Storage::RuleStore& ruleStore)
+void RuleManager::LoadAndCompileRulesFromStore(Storage::RuleStore& ruleStore, std::vector<std::string>& errors)
 {
-    ruleStore.LoadAllRulesFromDisk(m_Rules);
-    for (auto& rule : m_Rules) {
+    std::vector<Rule> loaded;
+    if (!ruleStore.LoadAllRulesFromDisk(loaded, errors)) return;
+    for (auto& rule : loaded) {
         CompileRuleExpression(rule);
     }
+    m_Rules.swap(loaded);
 }
 
 void RuleManager::SortRulesByEvaluationOrder()
@@ -31,46 +62,36 @@ void RuleManager::CompileRuleExpression(Rule& rule)
 {
     rule.CompileError.clear();
     rule.CompiledExpr.reset();
-    rule.Root = (rule.ScriptBody.find("friendlyMonsterCount") != std::string::npos)
-        ? RuleRoot::Friendly
-        : RuleRoot::Hostile;
-    rule.UsesMonsterScan =
-        rule.ScriptBody.find("monsterCount") != std::string::npos
-        || rule.ScriptBody.find("friendlyMonsterCount") != std::string::npos;
-
-    const std::string& expr = rule.ScriptBody;
-    if (expr.empty()) {
+    if (rule.ScriptBody.empty()) {
         rule.CompileError = "Expression is empty";
         return;
     }
 
-    rule.CompiledExpr = std::make_unique<CompiledExpression>();
-    if (!rule.CompiledExpr->CompileExpressionString(expr, rule.CompileError)) {
-        rule.CompiledExpr.reset();
-        return;
+    auto compiled = std::make_unique<CompiledExpression>();
+    if (compiled->CompileExpressionString(rule.ScriptBody, rule.CompileError)) {
+        rule.CompiledExpr = std::move(compiled);
     }
 }
 
-void RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(
-    const PluginSDK::Context& pluginContext,
-    const PluginSDK::Snapshot& gameSnapshot,
-    Core::EvalTickCache& tickCache,
-    Core::AnimationLock& animationLock,
-    const std::function<void(const Rule&)>& onRuleFired)
+ReadyRuleScope RuleManager::GetReadyRuleScope(std::chrono::steady_clock::time_point evaluationTime) const
 {
-    const Core::EvalTickCacheScope tickCacheScope(tickCache);
-
-    const auto now = std::chrono::steady_clock::now();
-    const auto isReady = [now](const Rule& rule) {
-        if (!rule.Enabled || !rule.CompiledExpr || !rule.CompiledExpr->HasCompiledExpression()) {
-            return false;
+    auto scope = ReadyRuleScope::None;
+    for (const Rule& rule : m_Rules) {
+        if (!IsRuleReady(rule, evaluationTime)) continue;
+        if (rule.CompiledExpr->NeedsHostileMonsters() || rule.CompiledExpr->NeedsFriendlyMonsters()) {
+            return ReadyRuleScope::Monster;
         }
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - rule.LastFired).count();
-        return elapsedMs >= static_cast<long long>(rule.CooldownSec * 1000.0f);
-    };
+        scope = ReadyRuleScope::Player;
+    }
+    return scope;
+}
 
-    static constexpr size_t kMaxCandidates = 100;
+void RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(
+    const PluginSDK::Snapshot& gameSnapshot,
+    std::chrono::steady_clock::time_point evaluationTime,
+    const Core::EvalTickCache& tickCache,
+    const std::function<bool(const Rule&)>& tryFireRule)
+{
     static thread_local std::vector<const PluginSDK::Entity*> hostileMonsters;
     static thread_local std::vector<const PluginSDK::Entity*> friendlyMonsters;
     bool candidatesBuilt = false;
@@ -80,46 +101,38 @@ void RuleManager::EvaluateRulesAgainstSnapshotUntilFirstFire(
             rule.LastEvalResult = false;
             continue;
         }
-        if (!isReady(rule)) continue;
+        if (!IsRuleReady(rule, evaluationTime)) continue;
 
-        bool fired = false;
-        if (!rule.UsesMonsterScan) {
-            fired = rule.CompiledExpr->EvaluatePlayerCondition(pluginContext);
-        } else {
-            if (!candidatesBuilt) {
-                bool needHostile = false;
-                bool needFriendly = false;
-                for (const Rule& candidateRule : m_Rules) {
-                    if (!candidateRule.UsesMonsterScan || !isReady(candidateRule)) continue;
-                    if (candidateRule.Root == RuleRoot::Friendly) needFriendly = true;
-                    else needHostile = true;
-                    if (needHostile && needFriendly) break;
-                }
-                BuildClosestMonsterCandidateListsForSnapshot(gameSnapshot, kMaxCandidates,
-                    needHostile, needFriendly, hostileMonsters, friendlyMonsters);
-                candidatesBuilt = true;
+        const auto& expression = *rule.CompiledExpr;
+        const bool scansMonsters = expression.NeedsHostileMonsters() || expression.NeedsFriendlyMonsters();
+        if (scansMonsters && !candidatesBuilt) {
+            bool needHostile = false;
+            bool needFriendly = false;
+            for (const Rule& candidateRule : m_Rules) {
+                if (!IsRuleReady(candidateRule, evaluationTime)) continue;
+                needHostile |= candidateRule.CompiledExpr->NeedsHostileMonsters();
+                needFriendly |= candidateRule.CompiledExpr->NeedsFriendlyMonsters();
+                if (needHostile && needFriendly) break;
             }
-
-            const auto& scanSet = rule.Root == RuleRoot::Friendly ? friendlyMonsters : hostileMonsters;
-            if (scanSet.empty()) continue;
-
-            for (const auto* entity : scanSet) {
-                if (rule.CompiledExpr->EvaluateExpressionAgainstEntity(pluginContext, *entity)) {
-                    fired = true;
-                    break;
-                }
-            }
+            BuildMonsterCandidateListsForSnapshot(
+                gameSnapshot, needHostile, needFriendly, hostileMonsters, friendlyMonsters);
+            candidatesBuilt = true;
         }
 
-        rule.LastEvalResult = fired;
-        if (fired && onRuleFired) {
-            onRuleFired(rule);
-            rule.LastFired = now;
+        rule.LastEvalResult = scansMonsters
+            ? expression.Evaluate(tickCache, hostileMonsters, friendlyMonsters)
+            : expression.Evaluate(tickCache);
+        if (rule.LastEvalResult && tryFireRule && tryFireRule(rule)) {
+            rule.LastFired = std::chrono::steady_clock::now();
             rule.EverFired = true;
-            animationLock.Engage(rule.WaitAfterPressMs);
+            if (rule.WaitAfterPressMs > 0.0f) {
+                const auto deadline = rule.LastFired +
+                    std::chrono::milliseconds(static_cast<int>(rule.WaitAfterPressMs));
+                m_AnimationLockUntil = std::max(m_AnimationLockUntil, deadline);
+            }
             firedAny = true;
         }
     }
 }
 
-}} // namespace AutoReflex::Rules
+} // namespace AutoReflex::Rules

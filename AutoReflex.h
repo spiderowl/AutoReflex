@@ -22,7 +22,8 @@
 
 #include "storage/SettingsStore.h"
 
-#include "core/AnimationLock.h"
+
+#include "core/EvalTickCache.h"
 
 
 
@@ -77,6 +78,8 @@ public:
 private:
 
     bool BindImGui() const;
+    const char* GetInputBlockReason() const;
+    const char* TryPressKey(uint16_t key) const;
 
     void LoadSettings();
 
@@ -94,7 +97,8 @@ private:
 
     std::unique_ptr<AutoReflex::Storage::SettingsStore> m_SettingsStore;
 
-    AutoReflex::Core::AnimationLock                     m_AnimationLock;
+
+    AutoReflex::Core::EvalTickCache                      m_EvalTickCache;
 
 
 
@@ -104,13 +108,11 @@ private:
 
 
 
-    bool                                  m_TestFireEnabled     = false;
+    const char*                           m_LastTestFireResult  = nullptr;
 
     bool                                  m_ShowGateReason      = false;
 
-    float                                 m_TestFireCooldownSec = 0.8f;
 
-    std::chrono::steady_clock::time_point m_LastTestFire;
 
 
 

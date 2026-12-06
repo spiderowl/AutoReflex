@@ -123,12 +123,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AutoReflex.cpp" />
-    <ClCompile Include="core\ShouldExecute.cpp" />
     <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui.cpp" />
     <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_draw.cpp" />
     <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_tables.cpp" />
     <ClCompile Include="$(POEFixerSdkRoot)\imgui\imgui_widgets.cpp" />
-    <ClCompile Include="rules\MonsterCandidateSelection.cpp" />
     <ClCompile Include="rules\RuleManager.cpp" />
     <ClCompile Include="scripting\ScriptEngineBuffsDebug.cpp" />
     <ClCompile Include="scripting\ScriptEngineDslPreprocessor.cpp" />
@@ -139,12 +137,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="AutoReflex.h" />
-    <ClInclude Include="core\AnimationLock.h" />
     <ClInclude Include="core\EvalTickCache.h" />
-    <ClInclude Include="core\ShouldExecute.h" />
     <ClInclude Include="game\KeySender.h" />
     <ClInclude Include="game\MonsterHelpers.h" />
-    <ClInclude Include="rules\MonsterCandidateSelection.h" />
     <ClInclude Include="rules\Rule.h" />
     <ClInclude Include="rules\RuleManager.h" />
     <ClInclude Include="scripting\exprtk.hpp" />

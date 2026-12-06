@@ -13,44 +13,34 @@
 #include <unordered_map>
 #include <vector>
 
-namespace AutoReflex {
-namespace Core {
+namespace AutoReflex::Core {
 
 class EvalTickCache {
 public:
+    // Start each evaluation tick with the context and snapshot used by its rules.
     void BeginTick(
         const PluginSDK::Context& pluginContext,
         const PluginSDK::Snapshot& gameSnapshot)
     {
-        playerHasGracePeriod_ = false;
+        context_ = &pluginContext;
         cursorByEntityId_.clear();
         buffsByComponentAddr_.clear();
 
         mouse_ = ImGui::GetMousePos();
 
-        if (const auto* buffs = GetOrLoadBuffs(pluginContext, gameSnapshot.Player.Components.Buffs)) {
-            playerHasGracePeriod_ =
-                std::ranges::find(*buffs, "grace_period", &PluginSDK::Buff::Name) != buffs->end();
+        const auto* buffs = GetOrLoadBuffs(gameSnapshot.Player.Components.Buffs);
+        playerHasGracePeriod_ = buffs &&
+            std::ranges::find(*buffs, "grace_period", &PluginSDK::Buff::Name) != buffs->end();
+        playerVitals_ = gameSnapshot.Vitals.IsValid ? gameSnapshot.Vitals : PluginSDK::Vitals{};
+        if (!playerVitals_.IsValid) {
+            playerVitals_.HPPercent = playerVitals_.ESPercent = playerVitals_.MPPercent = 100;
         }
-
-        playerVitals_ = gameSnapshot.Vitals;
-        playerVitalsReady_ = gameSnapshot.Vitals.IsValid;
     }
 
-    int PlayerHPPercent() const { return playerVitalsReady_ ? playerVitals_.HPPercent : 100; }
-    int PlayerESPercent() const { return playerVitalsReady_ ? playerVitals_.ESPercent : 100; }
-    int PlayerMPPercent() const { return playerVitalsReady_ ? playerVitals_.MPPercent : 100; }
-    int PlayerCurrentHP() const { return playerVitalsReady_ ? playerVitals_.CurrentHP : 0; }
-    int PlayerMaxHP() const { return playerVitalsReady_ ? playerVitals_.MaxHP : 0; }
-    int PlayerCurrentES() const { return playerVitalsReady_ ? playerVitals_.CurrentES : 0; }
-    int PlayerMaxES() const { return playerVitalsReady_ ? playerVitals_.MaxES : 0; }
-    int PlayerCurrentMP() const { return playerVitalsReady_ ? playerVitals_.CurrentMP : 0; }
-    int PlayerMaxMP() const { return playerVitalsReady_ ? playerVitals_.MaxMP : 0; }
-
+    const PluginSDK::Vitals& PlayerVitals() const { return playerVitals_; }
     bool PlayerHasGracePeriod() const { return playerHasGracePeriod_; }
 
     void GetOrComputeCursorDistance(
-        const PluginSDK::Context& pluginContext,
         const PluginSDK::Entity& entity,
         bool needPx,
         double& outDistSq,
@@ -61,7 +51,7 @@ public:
         if (inserted) {
             float screenX = 0.f;
             float screenY = 0.f;
-            if (pluginContext.Render.WorldToScreen(
+            if (context_->Render.WorldToScreen(
                     entity.WorldX, entity.WorldY, entity.WorldZ, screenX, screenY)) {
                 const float deltaX = screenX - mouse_.x;
                 const float deltaY = screenY - mouse_.y;
@@ -76,20 +66,19 @@ public:
     }
 
     const std::vector<PluginSDK::Buff>* GetOrLoadBuffs(
-        const PluginSDK::Context& pluginContext,
-        uintptr_t buffsComponentAddress) const
+        uintptr_t buffsComponentAddress,
+        bool preferAggregated = false) const
     {
         if (buffsComponentAddress == 0) return nullptr;
 
-        const auto existing = buffsByComponentAddr_.find(buffsComponentAddress);
-        if (existing != buffsByComponentAddr_.end()) {
-            return &existing->second;
+        auto [entry, inserted] = buffsByComponentAddr_.try_emplace(buffsComponentAddress);
+        auto& buffs = entry->second;
+        if (inserted) {
+            const auto& components = context_->Components;
+            if (preferAggregated) buffs = components.EnumerateAggregatedBuffs(buffsComponentAddress);
+            if (buffs.empty()) buffs = components.EnumerateBuffs(buffsComponentAddress);
         }
-
-        auto inserted = buffsByComponentAddr_.emplace(
-            buffsComponentAddress,
-            pluginContext.Components.EnumerateBuffs(buffsComponentAddress));
-        return &inserted.first->second;
+        return &buffs;
     }
 
 private:
@@ -98,27 +87,15 @@ private:
         double pixels = 1.0e9;
     };
 
+    const PluginSDK::Context* context_ = nullptr;
     ImVec2 mouse_{};
 
     bool playerHasGracePeriod_ = false;
 
-    bool playerVitalsReady_ = false;
     PluginSDK::Vitals playerVitals_{};
 
     mutable std::unordered_map<uint32_t, CursorDistance> cursorByEntityId_;
     mutable std::unordered_map<uintptr_t, std::vector<PluginSDK::Buff>> buffsByComponentAddr_;
 };
 
-inline thread_local const EvalTickCache* g_ActiveEvalTickCache = nullptr;
-
-class EvalTickCacheScope {
-public:
-    explicit EvalTickCacheScope(const EvalTickCache& cache) { g_ActiveEvalTickCache = &cache; }
-    ~EvalTickCacheScope() { g_ActiveEvalTickCache = nullptr; }
-
-    EvalTickCacheScope(const EvalTickCacheScope&) = delete;
-    EvalTickCacheScope& operator=(const EvalTickCacheScope&) = delete;
-};
-
-} // namespace Core
-} // namespace AutoReflex
+} // namespace AutoReflex::Core

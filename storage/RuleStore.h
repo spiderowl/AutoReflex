@@ -4,18 +4,22 @@
 #pragma once
 
 #include "../rules/Rule.h"
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace AutoReflex {
 namespace Storage {
 
+enum class RuleWriteResult { Saved, NameInUse, Failed };
+
 class RuleStore {
 public:
-    explicit RuleStore(const std::string& rulesDirectoryPath);
+    explicit RuleStore(std::filesystem::path rulesDirectoryPath);
 
     /** Saves a single rule to disk. */
     bool SaveRule(const Rules::Rule& rule);
+    RuleWriteResult CreateRule(const Rules::Rule& rule);
 
     /**
      * Loads a single rule from disk.
@@ -24,7 +28,8 @@ public:
      * @param outRule Output rule populated on success.
      * @returns True on success; otherwise false.
      */
-    bool LoadRuleFromDiskByName(const std::string& ruleName, Rules::Rule& outRule) const;
+    bool LoadRuleFromDiskByName(const std::string& ruleName, Rules::Rule& outRule,
+        std::string* error = nullptr) const;
 
     /** Deletes a rule file from disk. */
     bool DeleteRuleFromDiskByName(const std::string& ruleName);
@@ -36,18 +41,20 @@ public:
     std::vector<std::string> ListRuleNames() const;
 
     /**
-     * Loads all rules into a vector.
+     * Loads valid rule files in evaluation order.
      *
      * @param outRules Output vector populated and sorted by `Order`.
-     * @returns None.
+     * @param errors Receives an explanation for each skipped file or a directory error.
+     * @returns False if the directory could not be read.
      */
-    void LoadAllRulesFromDisk(std::vector<Rules::Rule>& outRules) const;
+    bool LoadAllRulesFromDisk(std::vector<Rules::Rule>& outRules, std::vector<std::string>& errors) const;
 
 private:
-    std::string m_RulesDir;
+    std::filesystem::path m_RulesDir;
+    RuleWriteResult WriteRule(const Rules::Rule& rule, bool replaceExisting);
 
     // JSON helpers
-    static std::string ruleFilePath(const std::string& rulesDir, const std::string& name);
+    std::filesystem::path RuleFilePath(const std::string& name) const;
     static std::string escapeJson(const std::string& s);
 };
 
